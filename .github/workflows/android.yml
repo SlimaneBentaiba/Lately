@@ -86,6 +86,9 @@ jobs:
       - name: Build debug APK
         run: dx build --platform android --target aarch64-linux-android
 
+      - name: Apply Lately app icon
+        run: bash tools/android-icon-patch.sh
+
       - name: Find APK
         id: apk
         run: |
