@@ -1,0 +1,16 @@
+[application]
+name = "Lately"
+
+[bundle]
+identifier = "com.lately.app"
+
+[web.app]
+title = "Lately"
+
+[android]
+min_sdk = 24
+target_sdk = 34
+compile_sdk = 34
+
+[android.application]
+supports_rtl = true
