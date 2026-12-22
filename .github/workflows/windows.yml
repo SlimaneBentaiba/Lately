@@ -1,0 +1,95 @@
+name: Windows desktop build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DX_VERSION: "0.7.10"
+
+jobs:
+  windows-desktop:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable, MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-desktop
+
+      - name: Install dx (Dioxus CLI)
+        run: |
+          $ErrorActionPreference = "Stop"
+          $base = "https://github.com/DioxusLabs/dioxus/releases/download/v${env:DX_VERSION}"
+          $f = "dx-x86_64-pc-windows-msvc.zip"
+          $tmp = $env:RUNNER_TEMP
+          Invoke-WebRequest -Uri "$base/$f" -OutFile "$tmp/$f"
+          Invoke-WebRequest -Uri "$base/$f.sha256" -OutFile "$tmp/$f.sha256"
+          $expected = (Get-Content "$tmp/$f.sha256" -Raw).Trim().Split(" ")[0].ToLower()
+          $actual = (Get-FileHash "$tmp/$f" -Algorithm SHA256).Hash.ToLower()
+          if ($expected -ne $actual) {
+            throw "dx checksum mismatch: expected $expected, got $actual"
+          }
+          $dxDir = "$tmp/dx"
+          Expand-Archive -Path "$tmp/$f" -DestinationPath $dxDir -Force
+          $dxExe = Get-ChildItem -Path $dxDir -Recurse -Filter "dx.exe" | Select-Object -First 1
+          if (-not $dxExe) { throw "dx.exe not found in archive" }
+          $binDir = "$env:USERPROFILE\.cargo\bin"
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          Copy-Item $dxExe.FullName "$binDir\dx.exe" -Force
+          Add-Content -Path $env:GITHUB_PATH -Value $binDir
+          & "$binDir\dx.exe" --version
+
+      - name: Build release desktop app
+        run: dx build --platform desktop --release
+
+      - name: Package exe and assets
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = Get-ChildItem -Path "target/dx" -Recurse -File -Filter "lately.exe" |
+            Where-Object { $_.FullName -match "\\release\\windows\\app\\lately\.exe$" } |
+            Select-Object -First 1
+          if (-not $exe) {
+            $exe = Get-ChildItem -Path "target/dx" -Recurse -File -Filter "*.exe" |
+              Where-Object { $_.FullName -match "\\release\\" -and $_.FullName -notmatch "setup" } |
+              Select-Object -First 1
+          }
+          if (-not $exe) { throw "Release exe not found under target/dx" }
+          Write-Host "Exe: $($exe.FullName)"
+
+          $assets = Join-Path $exe.DirectoryName "assets"
+          if (-not (Test-Path $assets)) { throw "Assets folder not found next to exe: $assets" }
+
+          $stage = "dist/windows"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item $exe.FullName (Join-Path $stage "lately.exe")
+          Copy-Item -Recurse $assets (Join-Path $stage "assets")
+
+          $zip = "dist/lately-windows-desktop.zip"
+          if (Test-Path $zip) { Remove-Item -Force $zip }
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip
+          Get-ChildItem $stage | Select-Object Name, Length | Format-Table
+          Get-Item $zip | Select-Object FullName, Length
+
+      - name: Upload Windows desktop zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: lately-windows-desktop
+          path: dist/lately-windows-desktop.zip
+          if-no-files-found: error

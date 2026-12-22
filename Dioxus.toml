@@ -3,7 +3,10 @@ name = "Lately"
 
 [bundle]
 identifier = "com.lately.app"
-icon = ["assets/icon.png"]
+icon = ["assets/icon.png", "assets/icon.ico"]
+
+[bundle.windows]
+icon_path = "assets/icon.ico"
 
 [web.app]
 title = "Lately"
