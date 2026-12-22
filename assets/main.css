@@ -123,11 +123,20 @@ body {
     color: var(--muted);
 }
 
-.preview-note {
+.notice {
     margin-top: 8px;
     font-size: 12px;
     font-style: italic;
     text-align: center;
+    color: var(--muted);
+}
+
+.loading,
+.empty {
+    padding: 48px 8px;
+    text-align: center;
+    font-style: italic;
+    font-size: 18px;
     color: var(--muted);
 }
 
@@ -294,6 +303,16 @@ figcaption {
     letter-spacing: 0.02em;
     font-style: italic;
     color: var(--muted);
+}
+
+.inside-btn {
+    width: 100%;
+    text-align: left;
+}
+
+.inside-btn:disabled {
+    opacity: 0.6;
+    cursor: default;
 }
 
 .leaders {

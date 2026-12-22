@@ -1,7 +1,10 @@
+mod db;
+mod feeds;
 mod images;
+mod refresh;
 
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use dioxus::prelude::*;
+use refresh::HomeData;
 
 const MAIN_CSS: Asset = asset!("/assets/main.css");
 
@@ -10,10 +13,6 @@ const FONT_HEADLINE: Asset = asset!("/assets/fonts/playfair-display.ttf");
 const FONT_BODY: Asset = asset!("/assets/fonts/old-standard-regular.ttf");
 const FONT_BODY_ITALIC: Asset = asset!("/assets/fonts/old-standard-italic.ttf");
 const FONT_BODY_BOLD: Asset = asset!("/assets/fonts/old-standard-bold.ttf");
-
-// Preview images only. Phase 2 replaces these with images from feeds.
-const LEAD_IMG: &[u8] = include_bytes!("../assets/preview/lead.jpg");
-const BRIEF_IMG: &[u8] = include_bytes!("../assets/preview/brief.jpg");
 
 #[derive(Clone, Copy, PartialEq)]
 enum Theme {
@@ -25,17 +24,35 @@ fn main() {
     dioxus::launch(App);
 }
 
-fn to_data_url(bytes: &[u8]) -> String {
-    match images::to_bw_jpeg(bytes) {
-        Ok(jpeg) => format!("data:image/jpeg;base64,{}", STANDARD.encode(jpeg)),
-        Err(_) => String::new(),
+/// Run the refresh on a worker thread and store the result in `state`.
+fn start_worker(mut state: Signal<HomeData, SyncStorage>) {
+    std::thread::spawn(move || {
+        let data = refresh::run();
+        state.set(data);
+    });
+}
+
+/// Mark `state` as loading and start a feed refresh. Ignore taps while loading.
+fn spawn_refresh(mut state: Signal<HomeData, SyncStorage>) {
+    let started = {
+        let mut s = state.write();
+        if s.loading {
+            false
+        } else {
+            s.loading = true;
+            true
+        }
+    };
+    if started {
+        start_worker(state);
     }
 }
 
 #[component]
 fn App() -> Element {
     let mut theme = use_signal(|| Theme::Paper);
-    let img_urls = use_hook(|| (to_data_url(LEAD_IMG), to_data_url(BRIEF_IMG)));
+    let state = use_signal_sync(HomeData::loading);
+    use_hook(move || start_worker(state));
 
     let font_css = format!(
         "@font-face {{ font-family: 'UnifrakturMaguntia'; src: url('{FONT_MASTHEAD}') format('truetype'); font-weight: 400; font-style: normal; font-display: swap; }}\n\
@@ -45,11 +62,24 @@ fn App() -> Element {
          @font-face {{ font-family: 'Old Standard TT'; src: url('{FONT_BODY_BOLD}') format('truetype'); font-weight: 700; font-style: normal; font-display: swap; }}"
     );
 
-    let (lead_url, brief_url) = img_urls.clone();
+    let data = state();
     let current = theme();
     let theme_attr = match current {
         Theme::Paper => "paper",
         Theme::Night => "night",
+    };
+    let today = chrono::Local::now()
+        .format("%A, %B %-d, %Y")
+        .to_string();
+    let since_text = if data.loading && data.lead.is_none() && data.note.is_none() {
+        "Since your last visit: …".to_string()
+    } else {
+        format!("Since your last visit: {} new", data.new_since_visit)
+    };
+    let notice = match (&data.note, data.loading && data.lead.is_some()) {
+        (Some(n), _) => Some(n.clone()),
+        (None, true) => Some("Refreshing…".to_string()),
+        _ => None,
     };
 
     rsx! {
@@ -83,77 +113,66 @@ fn App() -> Element {
             }
 
             div { class: "datebar",
-                span { class: "date", "Monday, December 21, 2026" }
-                span { class: "since", "Since your last visit: 5 new" }
+                span { class: "date", "{today}" }
+                span { class: "since", "{since_text}" }
             }
 
-            div { class: "preview-note", "Design preview — sample content" }
+            if let Some(n) = notice {
+                div { class: "notice", "{n}" }
+            }
 
             div { class: "front",
                 main { class: "front-main",
-                    article { class: "lead",
-                        div { class: "kicker", "Algeria" }
-                        h2 { class: "lead-headline",
-                            "Lead story headline appears here in Playfair Display bold"
-                        }
-                        p { class: "deck",
-                            "The deck under the headline is set in italic. It carries the short excerpt of the story."
-                        }
-                        figure { class: "lead-figure",
-                            img {
-                                class: "bw",
-                                src: "{lead_url}",
-                                alt: "Sample black and white photograph",
+                    if let Some(lead) = data.lead.clone() {
+                        article { class: "lead",
+                            div { class: "kicker", "{lead.section}" }
+                            h2 { class: "lead-headline", "{lead.title}" }
+                            if !lead.excerpt.is_empty() {
+                                p { class: "deck", "{lead.excerpt}" }
                             }
-                            figcaption { "Sample photograph — processed to black and white in Rust · Sample Source" }
+                            if let Some(src) = lead.image.clone() {
+                                figure { class: "lead-figure",
+                                    img {
+                                        class: "bw",
+                                        src: "{src}",
+                                        alt: "{lead.title}",
+                                    }
+                                    figcaption { "Photo: {lead.source}" }
+                                }
+                            }
+                            div { class: "meta", "{lead.source} · {lead.time_label}" }
                         }
-                        div { class: "meta", "Sample Source · 2h ago" }
-                    }
 
-                    div { class: "rule-double" }
+                        if !data.briefs.is_empty() {
+                            div { class: "rule-double" }
 
-                    div { class: "briefs",
-                        article { class: "brief",
-                            img {
-                                class: "bw brief-img",
-                                src: "{brief_url}",
-                                alt: "Sample black and white photograph",
-                            }
-                            div { class: "brief-text",
-                                div { class: "kicker", "Technology" }
-                                h3 { class: "brief-headline",
-                                    "Compact list stories use a small image beside the text"
+                            div { class: "briefs",
+                                for card in data.briefs.iter() {
+                                    article {
+                                        class: if card.image.is_some() { "brief" } else { "brief no-image" },
+                                        if let Some(src) = card.image.clone() {
+                                            img {
+                                                class: "bw brief-img",
+                                                src: "{src}",
+                                                alt: "{card.title}",
+                                            }
+                                        }
+                                        div { class: "brief-text",
+                                            div { class: "kicker", "{card.section}" }
+                                            h3 { class: "brief-headline", "{card.title}" }
+                                            if !card.excerpt.is_empty() {
+                                                p { class: "deck", "{card.excerpt}" }
+                                            }
+                                            div { class: "meta", "{card.source} · {card.time_label}" }
+                                        }
+                                    }
                                 }
-                                p { class: "deck",
-                                    "Small italic deck for the brief."
-                                }
-                                div { class: "meta", "Sample Source · 3h ago" }
-                            }
-                        }
-                        article { class: "brief no-image",
-                            div { class: "brief-text",
-                                div { class: "kicker", "World" }
-                                h3 { class: "brief-headline",
-                                    "Stories without an image keep the layout tidy"
-                                }
-                                p { class: "deck",
-                                    "Thin rules separate the stories on the page."
-                                }
-                                div { class: "meta", "Sample Source · 5h ago" }
                             }
                         }
-                        article { class: "brief no-image",
-                            div { class: "brief-text",
-                                div { class: "kicker", "Algeria" }
-                                h3 { class: "brief-headline",
-                                    "Section labels sit in small caps with wide letter spacing"
-                                }
-                                p { class: "deck",
-                                    "Headlines are bold serif. Body text uses Old Standard TT."
-                                }
-                                div { class: "meta", "Sample Source · 6h ago" }
-                            }
-                        }
+                    } else if data.loading {
+                        div { class: "loading", "Loading today's edition…" }
+                    } else {
+                        div { class: "empty", "No stories yet. Tap Refresh to try again." }
                     }
                 }
 
@@ -161,30 +180,27 @@ fn App() -> Element {
                     h2 { class: "inside-title", "Inside" }
                     div { class: "rule-double" }
                     ul { class: "inside-list",
-                        li {
-                            a { class: "inside-row",
-                                span { "Algeria" }
-                                span { class: "leaders" }
-                                span { class: "count", "2" }
-                            }
-                        }
-                        li {
-                            a { class: "inside-row",
-                                span { "World" }
-                                span { class: "leaders" }
-                                span { class: "count", "2" }
-                            }
-                        }
-                        li {
-                            a { class: "inside-row",
-                                span { "Technology" }
-                                span { class: "leaders" }
-                                span { class: "count", "1" }
+                        for c in data.counts.iter() {
+                            li {
+                                a { class: "inside-row",
+                                    span { "{c.name}" }
+                                    span { class: "leaders" }
+                                    span { class: "count", "{c.count}" }
+                                }
                             }
                         }
                     }
                     div { class: "rule-thin" }
                     ul { class: "inside-list",
+                        li {
+                            button {
+                                class: "inside-row plain inside-btn",
+                                r#type: "button",
+                                disabled: data.loading,
+                                onclick: move |_| spawn_refresh(state),
+                                if data.loading { "Refreshing…" } else { "Refresh" }
+                            }
+                        }
                         li {
                             a { class: "inside-row plain", span { "Saved" } }
                         }
