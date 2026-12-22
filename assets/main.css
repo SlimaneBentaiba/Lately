@@ -93,7 +93,25 @@ body {
     border-radius: 0;
 }
 
+.nav-back {
+    position: absolute;
+    top: 0;
+    left: 0;
+    min-width: 48px;
+    min-height: 48px;
+    padding: 0 8px;
+    font-family: var(--font-body);
+    font-size: 12px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.14em;
+    border: 1px solid var(--rule);
+    border-radius: 0;
+}
+
 .theme-toggle:focus-visible,
+.nav-back:focus-visible,
+.action-btn:focus-visible,
 .inside-row:focus-visible {
     outline: 2px solid var(--ink);
     outline-offset: 2px;
@@ -325,4 +343,106 @@ figcaption {
 .count {
     font-variant-numeric: tabular-nums;
     font-weight: 700;
+}
+
+/* Tappable stories */
+.tappable {
+    cursor: pointer;
+}
+
+/* Section page */
+.section-page {
+    max-width: 760px;
+    margin: 14px auto 0;
+}
+
+.section-head {
+    text-align: center;
+    padding-bottom: 10px;
+}
+
+.section-title {
+    margin: 4px 0 10px;
+    font-family: var(--font-headline);
+    font-weight: 700;
+    font-size: clamp(34px, 9vw, 64px);
+    line-height: 1.05;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+}
+
+.section-list {
+    margin-top: 4px;
+}
+
+/* Reader */
+.reader {
+    max-width: 720px;
+    margin: 14px auto 0;
+}
+
+.reader-headline {
+    margin: 6px 0 10px;
+    font-family: var(--font-headline);
+    font-weight: 700;
+    font-size: clamp(30px, 7vw, 52px);
+    line-height: 1.08;
+    letter-spacing: -0.005em;
+}
+
+.reader-byline {
+    font-size: 13px;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    color: var(--muted);
+}
+
+.reader-excerpt {
+    font-size: 19px;
+}
+
+.reader-note {
+    text-align: left;
+}
+
+.reader-body {
+    margin-top: 6px;
+}
+
+.reader-body p {
+    margin: 0 0 1em;
+    font-size: 18px;
+    line-height: 1.55;
+    text-align: justify;
+    hyphens: auto;
+    -webkit-hyphens: auto;
+}
+
+.reader-body p:first-of-type::first-letter {
+    float: left;
+    font-family: var(--font-headline);
+    font-weight: 700;
+    font-size: 3.1em;
+    line-height: 0.82;
+    padding: 4px 6px 0 0;
+}
+
+.reader-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    padding: 4px 0 8px;
+}
+
+.action-btn {
+    min-height: 48px;
+    min-width: 48px;
+    padding: 0 18px;
+    border: 1px solid var(--rule);
+    border-radius: 0;
+    font-family: var(--font-body);
+    font-size: 13px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.14em;
 }

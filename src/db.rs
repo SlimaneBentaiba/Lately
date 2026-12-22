@@ -107,6 +107,9 @@ pub fn init(db_path: &Path) -> Result<(), String> {
     let conn = Connection::open(db_path).map_err(es)?;
     conn.execute_batch("PRAGMA foreign_keys = ON;").map_err(es)?;
     conn.execute_batch(SCHEMA).map_err(es)?;
+    // Migrations for databases created by older versions. Ignore "duplicate column".
+    let _ = conn.execute("ALTER TABLE articles ADD COLUMN content TEXT", []);
+    let _ = conn.execute("ALTER TABLE articles ADD COLUMN byline TEXT", []);
     seed(&conn)?;
     let _ = DB.set(Mutex::new(conn));
     Ok(())
@@ -357,10 +360,10 @@ pub fn count_new(conn: &Connection, since: i64) -> Result<i64, String> {
     }
 }
 
-pub fn unread_counts(conn: &Connection, min_published: i64) -> Result<Vec<(String, i64)>, String> {
+pub fn unread_counts(conn: &Connection, min_published: i64) -> Result<Vec<(i64, String, i64)>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT s.name, COUNT(a.id)
+            "SELECT s.id, s.name, COUNT(a.id)
              FROM sections s
              LEFT JOIN articles a
                ON a.section_id = s.id AND a.read = 0 AND a.published_at >= ?1
@@ -370,7 +373,11 @@ pub fn unread_counts(conn: &Connection, min_published: i64) -> Result<Vec<(Strin
         .map_err(es)?;
     let rows = stmt
         .query_map(params![min_published], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
         })
         .map_err(es)?;
     let mut out = Vec::new();
@@ -378,6 +385,112 @@ pub fn unread_counts(conn: &Connection, min_published: i64) -> Result<Vec<(Strin
         out.push(r.map_err(es)?);
     }
     Ok(out)
+}
+
+/// Unread articles of one section, newest first.
+pub fn section_articles(
+    conn: &Connection,
+    section_id: i64,
+    min_published: i64,
+) -> Result<Vec<ArticleRow>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT a.id, a.title, a.excerpt, a.source_name, a.section_id, a.published_at, a.image_path, a.score,
+                    (SELECT COUNT(*) FROM article_sources x WHERE x.article_id = a.id)
+             FROM articles a
+             WHERE a.read = 0 AND a.published_at >= ?1 AND a.section_id = ?2
+             ORDER BY a.published_at DESC",
+        )
+        .map_err(es)?;
+    let rows = stmt
+        .query_map(params![min_published, section_id], |r| {
+            Ok(ArticleRow {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                excerpt: r.get(2)?,
+                source_name: r.get(3)?,
+                section_id: r.get(4)?,
+                section_name: String::new(),
+                published_at: r.get(5)?,
+                image_path: r.get(6)?,
+                score: r.get(7)?,
+                source_count: r.get(8)?,
+            })
+        })
+        .map_err(es)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(es)?);
+    }
+    Ok(out)
+}
+
+pub struct ArticleFull {
+    pub id: i64,
+    pub url: String,
+    pub title: String,
+    pub excerpt: String,
+    pub source_name: String,
+    pub section_name: String,
+    pub published_at: i64,
+    pub content: Option<String>,
+    pub byline: Option<String>,
+    pub saved: bool,
+}
+
+pub fn article_full(conn: &Connection, id: i64) -> Result<Option<ArticleFull>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT a.id, a.url, a.title, a.excerpt, a.source_name, s.name, a.published_at, a.content, a.byline, a.saved
+             FROM articles a JOIN sections s ON s.id = a.section_id
+             WHERE a.id = ?1",
+        )
+        .map_err(es)?;
+    let mut rows = stmt.query(params![id]).map_err(es)?;
+    match rows.next().map_err(es)? {
+        Some(r) => Ok(Some(ArticleFull {
+            id: r.get(0).map_err(es)?,
+            url: r.get(1).map_err(es)?,
+            title: r.get(2).map_err(es)?,
+            excerpt: r.get(3).map_err(es)?,
+            source_name: r.get(4).map_err(es)?,
+            section_name: r.get(5).map_err(es)?,
+            published_at: r.get(6).map_err(es)?,
+            content: r.get(7).map_err(es)?,
+            byline: r.get(8).map_err(es)?,
+            saved: r.get::<_, i64>(9).map_err(es)? != 0,
+        })),
+        None => Ok(None),
+    }
+}
+
+pub fn mark_read(conn: &Connection, id: i64) -> Result<(), String> {
+    conn.execute("UPDATE articles SET read = 1 WHERE id = ?1", params![id])
+        .map_err(es)?;
+    Ok(())
+}
+
+pub fn set_saved(conn: &Connection, id: i64, saved: bool) -> Result<(), String> {
+    conn.execute(
+        "UPDATE articles SET saved = ?1 WHERE id = ?2",
+        params![if saved { 1i64 } else { 0i64 }, id],
+    )
+    .map_err(es)?;
+    Ok(())
+}
+
+pub fn save_content(
+    conn: &Connection,
+    id: i64,
+    text: &str,
+    byline: Option<&str>,
+) -> Result<(), String> {
+    conn.execute(
+        "UPDATE articles SET content = ?1, byline = ?2 WHERE id = ?3",
+        params![text, byline, id],
+    )
+    .map_err(es)?;
+    Ok(())
 }
 
 /// (article url, image url from the feed) when the article still needs an image.

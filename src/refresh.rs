@@ -19,8 +19,28 @@ pub struct Card {
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct SectionCount {
+    pub id: i64,
     pub name: String,
     pub count: i64,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct SectionData {
+    pub loading: bool,
+    pub section_id: i64,
+    pub name: String,
+    pub cards: Vec<Card>,
+}
+
+impl SectionData {
+    pub fn loading(section_id: i64, name: String) -> Self {
+        SectionData {
+            loading: true,
+            section_id,
+            name,
+            cards: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -37,6 +57,7 @@ pub fn default_counts() -> Vec<SectionCount> {
     db::DEFAULT_SECTIONS
         .iter()
         .map(|(name, _)| SectionCount {
+            id: 0,
             name: name.to_string(),
             count: 0,
         })
@@ -366,16 +387,17 @@ pub fn run() -> HomeData {
     let lead = cards.first().cloned();
     let briefs: Vec<Card> = cards.iter().skip(1).cloned().collect();
 
+    let since = prev.unwrap_or(now - 86400);
     // Update last_opened only after a successful fetch.
     if any_ok {
+        let _ = db::with_conn(|c| db::meta_set(c, "prev_visit", &since.to_string()));
         let _ = db::with_conn(|c| db::meta_set(c, "last_opened", &now.to_string()));
     }
-    let since = prev.unwrap_or(now - 86400);
     let new_since_visit = db::with_conn(|c| db::count_new(c, since)).unwrap_or(0);
     let counts = match db::with_conn(|c| db::unread_counts(c, min_published)) {
         Ok(rows) => rows
             .into_iter()
-            .map(|(name, count)| SectionCount { name, count })
+            .map(|(id, name, count)| SectionCount { id, name, count })
             .collect(),
         Err(_) => default_counts(),
     };
@@ -399,6 +421,70 @@ pub fn run() -> HomeData {
         counts,
         new_since_visit,
         note,
+    }
+}
+
+/// Rebuild the Home data from the database only (no network).
+pub fn from_db() -> Option<HomeData> {
+    let images_dir = data_dir().join("images");
+    let now = db::now();
+    let min_published = now - 7 * 86400;
+    let sections = db::with_conn(|c| db::sections(c)).ok()?;
+    let mut items = db::with_conn(|c| db::unread_articles(c, min_published)).ok()?;
+    with_section_names(&mut items, &sections);
+    let section_ids: Vec<i64> = sections.iter().map(|(id, _)| *id).collect();
+    let ranked = rank_home(items, &section_ids, 10);
+    let cards: Vec<Card> = ranked
+        .iter()
+        .map(|a| to_card(a, &images_dir, now))
+        .collect();
+    let lead = cards.first().cloned();
+    let briefs: Vec<Card> = cards.iter().skip(1).cloned().collect();
+    let since = db::with_conn(|c| db::meta_get(c, "prev_visit"))
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(now - 86400);
+    let new_since_visit = db::with_conn(|c| db::count_new(c, since)).unwrap_or(0);
+    let counts = match db::with_conn(|c| db::unread_counts(c, min_published)) {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|(id, name, count)| SectionCount { id, name, count })
+            .collect(),
+        Err(_) => default_counts(),
+    };
+    Some(HomeData {
+        loading: false,
+        lead,
+        briefs,
+        counts,
+        new_since_visit,
+        note: None,
+    })
+}
+
+/// All unread articles of one section, newest first, with images.
+pub fn section_data(section_id: i64) -> SectionData {
+    let images_dir = data_dir().join("images");
+    let now = db::now();
+    let min_published = now - 7 * 86400;
+    let sections = db::with_conn(|c| db::sections(c)).unwrap_or_default();
+    let name = sections
+        .iter()
+        .find(|(id, _)| *id == section_id)
+        .map(|(_, n)| n.clone())
+        .unwrap_or_default();
+    let mut items = db::with_conn(|c| db::section_articles(c, section_id, min_published))
+        .unwrap_or_default();
+    for it in items.iter_mut() {
+        it.section_name = name.clone();
+    }
+    let cards: Vec<Card> = items.iter().map(|a| to_card(a, &images_dir, now)).collect();
+    SectionData {
+        loading: false,
+        section_id,
+        name,
+        cards,
     }
 }
 
