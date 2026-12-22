@@ -29,3 +29,12 @@ mobile = ["dioxus/mobile"]
 
 [profile.dev]
 opt-level = 1
+
+# Dioxus builds Android with the `android-release` profile (see dx platform profiles).
+# Inherit from release so the app is optimized, small, and stripped for phones.
+[profile.android-release]
+inherits = "release"
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
