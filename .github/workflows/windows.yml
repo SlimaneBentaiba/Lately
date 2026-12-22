@@ -36,19 +36,19 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $base = "https://github.com/DioxusLabs/dioxus/releases/download/v${env:DX_VERSION}"
-          $f = "dx-x86_64-pc-windows-msvc.zip"
+          $name = "dx-x86_64-pc-windows-msvc"
           $tmp = $env:RUNNER_TEMP
-          curl.exe -fsSL --retry 5 --retry-delay 3 --retry-all-errors -o "$tmp/$f" "$base/$f"
-          if ($LASTEXITCODE -ne 0) { throw "Failed to download $f" }
-          curl.exe -fsSL --retry 5 --retry-delay 3 --retry-all-errors -o "$tmp/${f}.sha256" "$base/${f}.sha256"
-          if ($LASTEXITCODE -ne 0) { throw "Failed to download ${f}.sha256" }
-          $expected = ((Get-Content "$tmp/${f}.sha256" -Raw).Trim() -split '\s+')[0].ToLower()
-          $actual = (Get-FileHash "$tmp/$f" -Algorithm SHA256).Hash.ToLower()
+          curl.exe -fsSL --retry 5 --retry-delay 3 --retry-all-errors -o "$tmp/$name.zip" "$base/$name.zip"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download $name.zip" }
+          curl.exe -fsSL --retry 5 --retry-delay 3 --retry-all-errors -o "$tmp/$name.sha256" "$base/$name.sha256"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download $name.sha256" }
+          $expected = ((Get-Content "$tmp/$name.sha256" -Raw).Trim() -split '\s+')[0].ToLower()
+          $actual = (Get-FileHash "$tmp/$name.zip" -Algorithm SHA256).Hash.ToLower()
           if ($expected -ne $actual) {
             throw "dx checksum mismatch: expected $expected, got $actual"
           }
           $dxDir = "$tmp/dx"
-          Expand-Archive -Path "$tmp/$f" -DestinationPath $dxDir -Force
+          Expand-Archive -Path "$tmp/$name.zip" -DestinationPath $dxDir -Force
           $dxExe = Get-ChildItem -Path $dxDir -Recurse -Filter "dx.exe" | Select-Object -First 1
           if (-not $dxExe) { throw "dx.exe not found in archive" }
           $binDir = "$env:USERPROFILE\.cargo\bin"
