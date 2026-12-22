@@ -108,35 +108,42 @@ fn is_image_type(t: &str) -> bool {
     t.to_ascii_lowercase().starts_with("image/")
 }
 
+/// Pick the largest image candidate declared in the feed entry.
+/// media:content and thumbnails with a width are compared by width;
+/// srcset candidates are compared by their width descriptor.
 fn pick_image(e: &Entry) -> Option<String> {
-    // 1. media:content
+    let mut best: Option<(u32, String)> = None;
+    let mut offer = |url: String, width: u32| {
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return;
+        }
+        let better = match &best {
+            Some((w, _)) => width > *w,
+            None => true,
+        };
+        if better {
+            best = Some((width, url));
+        }
+    };
     for m in &e.media {
         for c in &m.content {
             let url = match &c.url {
                 Some(u) => u.as_str().to_string(),
                 None => continue,
             };
-            if !(url.starts_with("http://") || url.starts_with("https://")) {
-                continue;
-            }
             let by_type = c
                 .content_type
                 .as_ref()
                 .map(|t| is_image_type(&t.to_string()))
                 .unwrap_or(false);
             if by_type || looks_image(&url) {
-                return Some(url);
+                offer(url, c.width.unwrap_or(0));
             }
         }
-        // 2. media:thumbnail
         for th in &m.thumbnails {
-            let url = th.image.uri.trim().to_string();
-            if url.starts_with("http://") || url.starts_with("https://") {
-                return Some(url);
-            }
+            offer(th.image.uri.trim().to_string(), th.image.width.unwrap_or(0));
         }
     }
-    // 3. enclosure links
     for l in &e.links {
         if l.rel.as_deref() == Some("enclosure") {
             let by_type = l
@@ -145,29 +152,28 @@ fn pick_image(e: &Entry) -> Option<String> {
                 .map(is_image_type)
                 .unwrap_or(false);
             if by_type || looks_image(&l.href) {
-                return Some(l.href.clone());
+                offer(l.href.clone(), 0);
             }
         }
     }
-    // 4. first <img> inside the content HTML
     if let Some(body) = e.content.as_ref().and_then(|c| c.body.as_deref()) {
-        if let Some(url) = first_img_src(body) {
-            return Some(url);
+        if let Some((url, width)) = first_img_src(body) {
+            offer(url, width);
         }
     }
-    // 5. image links
     for l in &e.links {
         if l.rel.as_deref() == Some("enclosure") {
             continue;
         }
-        if looks_image(&l.href) && (l.href.starts_with("http://") || l.href.starts_with("https://")) {
-            return Some(l.href.clone());
+        if looks_image(&l.href) {
+            offer(l.href.clone(), 0);
         }
     }
-    None
+    best.map(|(_, url)| url)
 }
 
-fn first_img_src(html: &str) -> Option<String> {
+/// Read the first <img> in HTML. Prefer the largest srcset candidate.
+fn first_img_src(html: &str) -> Option<(String, u32)> {
     let lower = html.to_ascii_lowercase();
     let mut search = 0;
     while let Some(rel) = lower[search..].find("<img") {
@@ -177,10 +183,37 @@ fn first_img_src(html: &str) -> Option<String> {
             None => break,
         };
         let attrs = parse_attrs(&html[start..end]);
-        if let Some((_, v)) = attrs.iter().find(|(k, _)| k == "src") {
-            let url = decode_entities(v.trim());
+        let mut best: Option<(u32, String)> = None;
+        if let Some((_, v)) = attrs.iter().find(|(k, _)| k == "srcset") {
+            for part in decode_entities(v).split(',') {
+                let mut it = part.split_whitespace();
+                let url = match it.next() {
+                    Some(u) if !u.is_empty() => u.to_string(),
+                    _ => continue,
+                };
+                let width = it
+                    .next()
+                    .and_then(|d| d.trim_end_matches(['w', 'W']).parse::<u32>().ok())
+                    .unwrap_or(0);
+                if best.as_ref().map(|(w, _)| width > *w).unwrap_or(true) {
+                    best = Some((width, url));
+                }
+            }
+        }
+        if best.is_none() {
+            if let Some((_, v)) = attrs.iter().find(|(k, _)| k == "src") {
+                let url = decode_entities(v.trim());
+                let width = attrs
+                    .iter()
+                    .find(|(k, _)| k == "width")
+                    .and_then(|(_, w)| w.parse::<u32>().ok())
+                    .unwrap_or(0);
+                best = Some((width, url));
+            }
+        }
+        if let Some((width, url)) = best {
             if url.starts_with("http://") || url.starts_with("https://") {
-                return Some(url);
+                return Some((url, width));
             }
         }
         search = end + 1;

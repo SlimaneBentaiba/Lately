@@ -227,12 +227,17 @@ pub fn rank_home(mut items: Vec<ArticleRow>, section_ids: &[i64], limit: usize) 
     selected
 }
 
-fn to_card(a: &ArticleRow, images_dir: &Path, now: i64) -> Card {
-    let image = a
-        .image_path
-        .as_ref()
-        .and_then(|p| std::fs::read(images_dir.join(p)).ok())
-        .map(|b| format!("data:image/jpeg;base64,{}", STANDARD.encode(b)));
+/// Build a card. Only the lead card reads the cached image from disk.
+/// List cards never carry image data.
+fn to_card(a: &ArticleRow, images_dir: &Path, now: i64, with_image: bool) -> Card {
+    let image = if with_image {
+        a.image_path
+            .as_ref()
+            .and_then(|p| std::fs::read(images_dir.join(p)).ok())
+            .map(|b| format!("data:image/jpeg;base64,{}", STANDARD.encode(b)))
+    } else {
+        None
+    };
     Card {
         id: a.id,
         title: a.title.clone(),
@@ -244,21 +249,47 @@ fn to_card(a: &ArticleRow, images_dir: &Path, now: i64) -> Card {
     }
 }
 
+/// Download the best image for an article and cache it when it passes the
+/// quality gate (natural width >= `images::MIN_WIDTH`). Small thumbnails are
+/// rejected, so the hero frame is never stretched.
+pub fn ensure_image(id: i64, page_url: &str) {
+    let Ok(Some((_, hint))) = db::with_conn(|c| db::image_job(c, id)) else {
+        return;
+    };
+    let images_dir = data_dir().join("images");
+    let _ = std::fs::create_dir_all(&images_dir);
+    let Ok(client) = feeds::build_client() else {
+        return;
+    };
+    process_image(&client, &images_dir, id, page_url, hint.as_deref());
+}
+
 fn process_image(client: &Client, images_dir: &Path, id: i64, page_url: &str, hint: Option<&str>) {
-    let mut image_url = hint.map(|s| s.to_string());
-    if image_url.is_none() {
-        image_url = feeds::fetch_og_image(client, page_url);
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(og) = feeds::fetch_og_image(client, page_url) {
+        candidates.push(og);
+    }
+    if let Some(h) = hint {
+        if !candidates.iter().any(|u| u == h) {
+            candidates.push(h.to_string());
+        }
     }
     let mut done = false;
-    if let Some(iu) = image_url {
-        if let Some(bytes) = feeds::download_bytes(client, &iu, feeds::MAX_IMAGE_BYTES) {
-            if let Ok(jpeg) = images::to_bw_jpeg(&bytes) {
+    for iu in candidates {
+        let Some(bytes) = feeds::download_bytes(client, &iu, feeds::MAX_IMAGE_BYTES) else {
+            continue;
+        };
+        match images::prepare_jpeg(&bytes) {
+            Ok(Some(jpeg)) => {
                 let name = format!("img_{id}.jpg");
                 if std::fs::write(images_dir.join(&name), &jpeg).is_ok() {
                     let _ = db::with_conn(|c| db::set_image(c, id, &name));
                     done = true;
+                    break;
                 }
             }
+            Ok(None) => continue,
+            Err(_) => continue,
         }
     }
     if !done {
@@ -363,9 +394,28 @@ pub fn run() -> HomeData {
     with_section_names(&mut items, &sections);
     let ranked = rank_home(items, &section_ids, 10);
 
-    // Download and convert images for the top stories that have none yet.
+    // One-time reset when the image pipeline changes (old cache was grayscale
+    // and upscaled to 800px).
+    if db::with_conn(|c| db::meta_get(c, "image_pipeline"))
+        .ok()
+        .flatten()
+        .as_deref()
+        != Some("2")
+    {
+        let _ = db::with_conn(|c| db::reset_images(c));
+        if let Ok(rd) = std::fs::read_dir(&images_dir) {
+            for e in rd.flatten() {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+        let _ = db::with_conn(|c| db::meta_set(c, "image_pipeline", "2"));
+    }
+
+    // Download images for the top stories that have none yet. Only the first
+    // three ranked stories can show an image (the lead on Home and images in
+    // articles), so limit the work to keep refresh fast.
     let mut jobs: Vec<(i64, String, Option<String>)> = Vec::new();
-    for a in &ranked {
+    for a in ranked.iter().take(3) {
         if a.image_path.is_some() {
             continue;
         }
@@ -393,7 +443,8 @@ pub fn run() -> HomeData {
     let ranked = rank_home(items, &section_ids, 10);
     let cards: Vec<Card> = ranked
         .iter()
-        .map(|a| to_card(a, &images_dir, now))
+        .enumerate()
+        .map(|(i, a)| to_card(a, &images_dir, now, i == 0))
         .collect();
     let lead = cards.first().cloned();
     let briefs: Vec<Card> = cards.iter().skip(1).cloned().collect();
@@ -447,7 +498,8 @@ pub fn from_db() -> Option<HomeData> {
     let ranked = rank_home(items, &section_ids, 10);
     let cards: Vec<Card> = ranked
         .iter()
-        .map(|a| to_card(a, &images_dir, now))
+        .enumerate()
+        .map(|(i, a)| to_card(a, &images_dir, now, i == 0))
         .collect();
     let lead = cards.first().cloned();
     let briefs: Vec<Card> = cards.iter().skip(1).cloned().collect();
@@ -490,7 +542,10 @@ pub fn section_data(section_id: i64) -> SectionData {
     for it in items.iter_mut() {
         it.section_name = name.clone();
     }
-    let cards: Vec<Card> = items.iter().map(|a| to_card(a, &images_dir, now)).collect();
+    let cards: Vec<Card> = items
+        .iter()
+        .map(|a| to_card(a, &images_dir, now, false))
+        .collect();
     SectionData {
         loading: false,
         section_id,

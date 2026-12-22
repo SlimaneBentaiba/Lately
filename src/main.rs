@@ -19,14 +19,134 @@ const MAIN_CSS: Asset = asset!("/assets/main.css");
 
 const FONT_MASTHEAD: Asset = asset!("/assets/fonts/UnifrakturMaguntia-Book.ttf");
 const FONT_HEADLINE: Asset = asset!("/assets/fonts/playfair-display.ttf");
-const FONT_BODY: Asset = asset!("/assets/fonts/old-standard-regular.ttf");
-const FONT_BODY_ITALIC: Asset = asset!("/assets/fonts/old-standard-italic.ttf");
-const FONT_BODY_BOLD: Asset = asset!("/assets/fonts/old-standard-bold.ttf");
+const FONT_TEXT: Asset = asset!("/assets/fonts/STIXTwoText-Regular.ttf");
+const FONT_TEXT_SEMIBOLD: Asset = asset!("/assets/fonts/STIXTwoText-SemiBold.ttf");
 
 #[derive(Clone, Copy, PartialEq)]
 enum Theme {
     Paper,
     Night,
+}
+
+impl Theme {
+    fn from_setting(v: Option<&str>) -> Option<Theme> {
+        match v {
+            Some("paper") => Some(Theme::Paper),
+            Some("night") => Some(Theme::Night),
+            _ => None,
+        }
+    }
+
+    fn setting_value(self) -> &'static str {
+        match self {
+            Theme::Paper => "paper",
+            Theme::Night => "night",
+        }
+    }
+}
+
+/// Minimum horizontal/vertical size of a tap target.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+const TAP_MIN: i32 = 44;
+
+/// Match the Android status and navigation bars to the active theme.
+fn apply_system_bars(theme: Theme) {
+    #[cfg(target_os = "android")]
+    {
+        use jni::objects::{JObject, JValue};
+
+        let (bg, light_icons): (i32, bool) = match theme {
+            Theme::Paper => (0xFFE3D1A9u32 as i32, false),
+            Theme::Night => (0xFF000000u32 as i32, true),
+        };
+        let ctx = ndk_context::android_context();
+        let Ok(vm) = (unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }) else {
+            return;
+        };
+        let Ok(mut env) = vm.attach_current_thread() else {
+            return;
+        };
+        let activity = unsafe { JObject::from_raw(ctx.context() as jni::sys::jobject) };
+        let window = match env
+            .call_method(&activity, "getWindow", "()Landroid/view/Window;", &[])
+            .and_then(|v| v.l())
+        {
+            Ok(w) if !w.is_null() => w,
+            _ => {
+                let _ = env.exception_clear();
+                return;
+            }
+        };
+        let _ = env.call_method(
+            &window,
+            "setStatusBarColor",
+            "(I)V",
+            &[JValue::Int(bg)],
+        );
+        let _ = env.exception_clear();
+        let _ = env.call_method(
+            &window,
+            "setNavigationBarColor",
+            "(I)V",
+            &[JValue::Int(bg)],
+        );
+        let _ = env.exception_clear();
+        // Dark icons on Paper, light icons on Night.
+        // View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR = 0x2000 (API 23)
+        // View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR = 0x10 (API 26)
+        if let Ok(decor) = env
+            .call_method(&window, "getDecorView", "()Landroid/view/View;", &[])
+            .and_then(|v| v.l())
+        {
+            let mask: i32 = 0x2000 | 0x10;
+            if let Ok(vis) = env
+                .call_method(&decor, "getSystemUiVisibility", "()I", &[])
+                .and_then(|v| v.i())
+            {
+                let new_vis = if light_icons { vis & !mask } else { vis | mask };
+                let _ = env.call_method(
+                    &decor,
+                    "setSystemUiVisibility",
+                    "(I)V",
+                    &[JValue::Int(new_vis)],
+                );
+                let _ = env.exception_clear();
+            } else {
+                let _ = env.exception_clear();
+            }
+        } else {
+            let _ = env.exception_clear();
+        }
+        let _ = TAP_MIN;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = theme;
+    }
+}
+
+fn load_theme() -> (Theme, bool) {
+    refresh::ensure_db();
+    let saved = db::with_conn(|c| db::setting_get(c, "theme"))
+        .ok()
+        .flatten();
+    match Theme::from_setting(saved.as_deref()) {
+        Some(t) => (t, true),
+        None => (Theme::Paper, false),
+    }
+}
+
+fn save_theme(theme: Theme) {
+    let _ = db::with_conn(|c| db::setting_set(c, "theme", theme.setting_value()));
+}
+
+fn toggle_theme(mut theme: Signal<Theme>) {
+    let next = match theme() {
+        Theme::Paper => Theme::Night,
+        Theme::Night => Theme::Paper,
+    };
+    theme.set(next);
+    save_theme(next);
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -259,10 +379,14 @@ fn open_article(
             r.loading = false;
             match res {
                 Ok((paragraphs, byline)) => {
+                    let fresh_image = reader::preview(id).article.and_then(|a| a.image);
                     if let Some(a) = r.article.as_mut() {
                         a.paragraphs = paragraphs;
                         if byline.is_some() {
                             a.byline = byline;
+                        }
+                        if fresh_image.is_some() {
+                            a.image = fresh_image;
                         }
                     }
                     r.note = None;
@@ -576,7 +700,7 @@ fn lead_story(
             }
             if !card.excerpt.is_empty() {
                 p {
-                    class: "deck",
+                    class: "deck clamp",
                     "data-tblock": "{dk}",
                     dir: "{ddir}",
                     lang: if ddir == "rtl" { "ar" } else { "en" },
@@ -584,9 +708,11 @@ fn lead_story(
                 }
             }
             if let Some(src) = image {
-                figure { class: "lead-figure",
-                    img { class: "bw", src: "{src}", alt: "{card.title}" }
-                    figcaption { "Photo: {card.source}" }
+                figure { class: "hero-figure",
+                    div { class: "hero-frame",
+                        img { src: "{src}", alt: "{card.title}", decoding: "async" }
+                    }
+                    figcaption { class: "photo-credit", "Photo: {card.source}" }
                 }
             }
             div { class: "meta", "{card.source} · {card.time_label}" }
@@ -601,43 +727,32 @@ fn brief_story(
     tr: TranslateUi,
 ) -> Element {
     let id = card.id;
-    let image = card.image.clone();
-    let class = if image.is_some() {
-        "brief tappable"
-    } else {
-        "brief no-image tappable"
-    };
     let hk = format!("a{}:h", card.id);
     let dk = format!("a{}:d", card.id);
     let (title, hdir) = block_text(&hk, &card.title, &tr);
     let (deck, ddir) = block_text(&dk, &card.excerpt, &tr);
     rsx! {
         article {
-            class: "{class}",
+            class: "brief tappable",
             onclick: move |_| open_article(id, trail, reader_sig),
-            if let Some(src) = image {
-                img { class: "bw brief-img", src: "{src}", alt: "{card.title}" }
+            div { class: "kicker", "{card.section}" }
+            h3 {
+                class: "brief-headline",
+                "data-tblock": "{hk}",
+                dir: "{hdir}",
+                lang: if hdir == "rtl" { "ar" } else { "en" },
+                "{title}"
             }
-            div { class: "brief-text",
-                div { class: "kicker", "{card.section}" }
-                h3 {
-                    class: "brief-headline",
-                    "data-tblock": "{hk}",
-                    dir: "{hdir}",
-                    lang: if hdir == "rtl" { "ar" } else { "en" },
-                    "{title}"
+            if !card.excerpt.is_empty() {
+                p {
+                    class: "deck clamp",
+                    "data-tblock": "{dk}",
+                    dir: "{ddir}",
+                    lang: if ddir == "rtl" { "ar" } else { "en" },
+                    "{deck}"
                 }
-                if !card.excerpt.is_empty() {
-                    p {
-                        class: "deck",
-                        "data-tblock": "{dk}",
-                        dir: "{ddir}",
-                        lang: if ddir == "rtl" { "ar" } else { "en" },
-                        "{deck}"
-                    }
-                }
-                div { class: "meta", "{card.source} · {card.time_label}" }
             }
+            div { class: "meta", "{card.source} · {card.time_label}" }
         }
     }
 }
@@ -660,7 +775,6 @@ fn section_row(
                     }
                 },
                 span { "{c.name}" }
-                span { class: "leaders" }
                 span { class: "count", "{c.count}" }
             }
         }
@@ -684,7 +798,6 @@ fn section_page(
                 div { class: "kicker", "Section" }
                 h2 { class: "section-title", "{sec.name}" }
             }
-            div { class: "rule-double" }
             div { class: "brief-bar",
                 button {
                     class: "action-btn",
@@ -751,6 +864,14 @@ fn reader_page(
 
     rsx! {
         main { class: "reader",
+            if let Some(img) = a.image.clone() {
+                figure { class: "hero-figure",
+                    div { class: "hero-frame",
+                        img { src: "{img}", alt: "{a.title}", decoding: "async" }
+                    }
+                    figcaption { class: "photo-credit", "Photo: {a.source}" }
+                }
+            }
             div { class: "kicker", "{a.section}" }
             h2 {
                 class: "reader-headline",
@@ -760,7 +881,6 @@ fn reader_page(
                 "{title}"
             }
             div { class: "reader-byline", "{byline_line}" }
-            div { class: "rule-thin" }
             {brief_box(sum_open, sum_busy, sum_text, sum_err, "reader-summary")}
             if rd.loading {
                 div { class: "loading", "Opening article…" }
@@ -790,7 +910,6 @@ fn reader_page(
                 }
                 div { class: "notice reader-note", "{note}" }
             }
-            div { class: "rule-thin" }
             div { class: "reader-actions",
                 button {
                     class: "action-btn",
@@ -946,7 +1065,6 @@ fn SettingsScreen() -> Element {
                 div { class: "kicker", "Lately" }
                 h2 { class: "section-title", "Settings" }
             }
-            div { class: "rule-double" }
 
             h3 { class: "settings-h", "AI provider" }
             p { class: "settings-note",
@@ -1049,7 +1167,6 @@ fn SettingsScreen() -> Element {
                 }
             }
 
-            div { class: "rule-thin" }
             div { class: "settings-actions",
                 button {
                     class: "action-btn",
@@ -1073,7 +1190,9 @@ fn SettingsScreen() -> Element {
 
 #[component]
 fn App() -> Element {
-    let mut theme = use_signal(|| Theme::Paper);
+    let (initial_theme, saved_theme) = load_theme();
+    let mut theme = use_signal(move || initial_theme);
+    let mut theme_saved = use_signal(move || saved_theme);
     let home = use_signal_sync(HomeData::loading);
     let section = use_signal_sync(|| SectionData::loading(0, String::new()));
     let reader_sig = use_signal_sync(ReaderData::empty);
@@ -1083,6 +1202,33 @@ fn App() -> Element {
     use_hook(move || start_worker(home));
     use_hook(move || install_back_listener(trail, home, section));
     use_hook(move || install_translate_bridge(translate_ui));
+    // On first launch (no saved override), follow the system appearance.
+    use_hook(move || {
+        if !theme_saved() {
+            spawn(async move {
+                let dark = document::eval(
+                    "!!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches)",
+                )
+                .join::<bool>()
+                .await
+                .unwrap_or(false);
+                if !theme_saved() && dark {
+                    theme.set(Theme::Night);
+                }
+            });
+        }
+    });
+    use_effect(move || {
+        let t = theme();
+        apply_system_bars(t);
+        let bg = match t {
+            Theme::Paper => "#E3D1A9",
+            Theme::Night => "#000000",
+        };
+        let _ = document::eval(&format!(
+            "try {{ var m = document.querySelector('meta[name=\"theme-color\"]'); if (!m) {{ m = document.createElement('meta'); m.name = 'theme-color'; document.head.appendChild(m); }} m.content = '{bg}'; }} catch (e) {{}}"
+        ));
+    });
     // Turning off translation when the screen changes.
     use_effect(move || {
         let _ = trail.read();
@@ -1092,9 +1238,8 @@ fn App() -> Element {
     let font_css = format!(
         "@font-face {{ font-family: 'UnifrakturMaguntia'; src: url('{FONT_MASTHEAD}') format('truetype'); font-weight: 400; font-style: normal; font-display: swap; }}\n\
          @font-face {{ font-family: 'Playfair Display'; src: url('{FONT_HEADLINE}') format('truetype'); font-weight: 400 900; font-style: normal; font-display: swap; }}\n\
-         @font-face {{ font-family: 'Old Standard TT'; src: url('{FONT_BODY}') format('truetype'); font-weight: 400; font-style: normal; font-display: swap; }}\n\
-         @font-face {{ font-family: 'Old Standard TT'; src: url('{FONT_BODY_ITALIC}') format('truetype'); font-weight: 400; font-style: italic; font-display: swap; }}\n\
-         @font-face {{ font-family: 'Old Standard TT'; src: url('{FONT_BODY_BOLD}') format('truetype'); font-weight: 700; font-style: normal; font-display: swap; }}"
+         @font-face {{ font-family: 'STIX Two Text'; src: url('{FONT_TEXT}') format('truetype'); font-weight: 400; font-style: normal; font-display: swap; }}\n\
+         @font-face {{ font-family: 'STIX Two Text'; src: url('{FONT_TEXT_SEMIBOLD}') format('truetype'); font-weight: 600; font-style: normal; font-display: swap; }}"
     );
 
     let screen = trail.read().last().cloned().unwrap_or(Screen::Home);
@@ -1110,13 +1255,20 @@ fn App() -> Element {
         Theme::Paper => "paper",
         Theme::Night => "night",
     };
+    let toggle_label = match current_theme {
+        Theme::Paper => "Switch to Night mode",
+        Theme::Night => "Switch to Paper mode",
+    };
     let today = chrono::Local::now()
         .format("%A, %B %-d, %Y")
         .to_string();
-    let since_text = if home_data.loading && home_data.lead.is_none() && home_data.note.is_none() {
-        "Since your last visit: …".to_string()
+    let date_line = if home_data.new_since_visit > 0 {
+        format!(
+            "{today} · Since your last visit: {} new",
+            home_data.new_since_visit
+        )
     } else {
-        format!("Since your last visit: {} new", home_data.new_since_visit)
+        today
     };
     let notice = match (
         &home_data.note,
@@ -1140,123 +1292,125 @@ fn App() -> Element {
         style { dangerous_inner_html: "{font_css}" }
 
         div { class: "app", "data-theme": "{theme_attr}",
-            header { class: "masthead-wrap",
-                if !is_home {
-                    button {
-                        class: "nav-back",
-                        r#type: "button",
-                        aria_label: "Go back",
-                        onclick: move |_| back_pressed(trail, home, section),
-                        "Back"
+            div { class: "page",
+                header { class: "masthead-block",
+                    div { class: "masthead-row",
+                        h1 { class: "masthead", "Lately" }
+                        button {
+                            class: "theme-toggle",
+                            r#type: "button",
+                            aria_label: "{toggle_label}",
+                            onclick: move |_| {
+                                theme_saved.set(true);
+                                toggle_theme(theme);
+                            },
+                            svg {
+                                width: "24",
+                                height: "24",
+                                view_box: "0 0 24 24",
+                                "aria-hidden": "true",
+                                fill: "none",
+                                stroke: "currentColor",
+                                stroke_width: "1.5",
+                                circle { cx: "12", cy: "12", r: "9" }
+                                path { d: "M12 3a9 9 0 0 1 0 18z", fill: "currentColor", stroke: "none" }
+                            }
+                        }
                     }
+                    div { class: "date-row",
+                        span { class: "date", "{date_line}" }
+                        if !is_home {
+                            button {
+                                class: "nav-back",
+                                r#type: "button",
+                                aria_label: "Go back",
+                                onclick: move |_| back_pressed(trail, home, section),
+                                "Back"
+                            }
+                        }
+                    }
+                    div { class: "rule-major" }
                 }
-                button {
-                    class: "theme-toggle",
-                    r#type: "button",
-                    aria_label: "Switch theme",
-                    onclick: move |_| {
-                        theme.set(match theme() {
-                            Theme::Paper => Theme::Night,
-                            Theme::Night => Theme::Paper,
-                        });
-                    },
-                    match current_theme {
-                        Theme::Paper => "Night",
-                        Theme::Night => "Paper",
-                    }
-                }
-                h1 { class: "masthead", "Lately" }
-                div { class: "rule-double" }
-            }
 
-            div { class: "datebar",
-                span { class: "date", "{today}" }
-                span { class: "since", "{since_text}" }
-            }
+                match screen {
+                    Screen::Home => rsx! {
+                        div { class: "front",
+                            main { class: "front-main",
+                                if let Some(n) = notice {
+                                    div { class: "notice", "{n}" }
+                                }
+                                div { class: "brief-bar",
+                                    button {
+                                        class: "action-btn",
+                                        r#type: "button",
+                                        disabled: brief_busy,
+                                        onclick: move |_| toggle_brief("home".to_string(), summaries, BriefJob::Home),
+                                        if brief_open { "Hide brief" } else { "Brief" }
+                                    }
+                                }
+                                {brief_box(brief_open, brief_busy, brief_text, brief_err, "")}
 
-            match screen {
-                Screen::Home => rsx! {
-                    if let Some(n) = notice {
-                        div { class: "notice", "{n}" }
-                    }
+                                if let Some(lead) = home_data.lead.clone() {
+                                    {lead_story(lead, trail, reader_sig, tr.clone())}
 
-                    div { class: "front",
-                        main { class: "front-main",
-                            div { class: "brief-bar",
-                                button {
-                                    class: "action-btn",
-                                    r#type: "button",
-                                    disabled: brief_busy,
-                                    onclick: move |_| toggle_brief("home".to_string(), summaries, BriefJob::Home),
-                                    if brief_open { "Hide brief" } else { "Brief" }
+                                    if !home_data.briefs.is_empty() {
+                                        div { class: "briefs",
+                                            for card in home_data.briefs.clone() {
+                                                {brief_story(card, trail, reader_sig, tr.clone())}
+                                            }
+                                        }
+                                    }
+                                } else if home_data.loading {
+                                    div { class: "loading", "Loading today's edition…" }
+                                } else {
+                                    div { class: "empty", "No stories yet. Tap Refresh to try again." }
                                 }
                             }
-                            {brief_box(brief_open, brief_busy, brief_text, brief_err, "")}
 
-                            if let Some(lead) = home_data.lead.clone() {
-                                {lead_story(lead, trail, reader_sig, tr.clone())}
-
-                                if !home_data.briefs.is_empty() {
-                                    div { class: "rule-double" }
-
-                                    div { class: "briefs",
-                                        for card in home_data.briefs.clone() {
-                                            {brief_story(card, trail, reader_sig, tr.clone())}
+                            aside { class: "inside",
+                                h2 { class: "inside-title", "Inside" }
+                                ul { class: "inside-list",
+                                    li {
+                                        button {
+                                            class: "inside-row inside-btn",
+                                            r#type: "button",
+                                            onclick: move |_| reload_home(home),
+                                            span { "Home" }
+                                        }
+                                    }
+                                    for c in home_data.counts.clone() {
+                                        {section_row(c, trail, section)}
+                                    }
+                                }
+                                ul { class: "footer-links",
+                                    li {
+                                        button {
+                                            class: "footer-link",
+                                            r#type: "button",
+                                            disabled: home_data.loading,
+                                            onclick: move |_| spawn_refresh(home),
+                                            if home_data.loading { "Refreshing…" } else { "Refresh" }
+                                        }
+                                    }
+                                    li {
+                                        a { class: "footer-link", span { "Saved" } }
+                                    }
+                                    li {
+                                        button {
+                                            class: "footer-link",
+                                            r#type: "button",
+                                            onclick: move |_| navigate(trail, Screen::Settings),
+                                            span { "Settings" }
                                         }
                                     }
                                 }
-                            } else if home_data.loading {
-                                div { class: "loading", "Loading today's edition…" }
-                            } else {
-                                div { class: "empty", "No stories yet. Tap Refresh to try again." }
                             }
                         }
-
-                        aside { class: "inside",
-                            h2 { class: "inside-title", "Inside" }
-                            div { class: "rule-double" }
-                            ul { class: "inside-list",
-                                li {
-                                    button {
-                                        class: "inside-row inside-btn",
-                                        r#type: "button",
-                                        onclick: move |_| reload_home(home),
-                                        span { "Home" }
-                                    }
-                                }
-                                for c in home_data.counts.clone() {
-                                    {section_row(c, trail, section)}
-                                }
-                            }
-                            div { class: "rule-thin" }
-                            ul { class: "inside-list",
-                                li {
-                                    button {
-                                        class: "inside-row plain inside-btn",
-                                        r#type: "button",
-                                        disabled: home_data.loading,
-                                        onclick: move |_| spawn_refresh(home),
-                                        if home_data.loading { "Refreshing…" } else { "Refresh" }
-                                    }
-                                }
-                                li {
-                                    a { class: "inside-row plain", span { "Saved" } }
-                                }
-                                li {
-                                    button {
-                                        class: "inside-row plain inside-btn",
-                                        r#type: "button",
-                                        onclick: move |_| navigate(trail, Screen::Settings),
-                                        span { "Settings" }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                },
-                Screen::Section(_) => { section_page(sec_data, trail, reader_sig, tr.clone(), summaries) },
-                Screen::Reader(_) => { reader_page(rd, reader_sig, tr.clone(), summaries, trail, home, section) },
-                Screen::Settings => rsx! { SettingsScreen {} },
+                    },
+                    Screen::Section(_) => { section_page(sec_data, trail, reader_sig, tr.clone(), summaries) },
+                    Screen::Reader(_) => { reader_page(rd, reader_sig, tr.clone(), summaries, trail, home, section) },
+                    Screen::Settings => rsx! { SettingsScreen {} },
+                }
             }
 
             if show_translate {

@@ -16,6 +16,7 @@ pub struct ReaderArticle {
     pub byline: Option<String>,
     pub paragraphs: Vec<String>,
     pub saved: bool,
+    pub image: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -57,6 +58,16 @@ pub fn split_paragraphs(text: &str) -> Vec<String> {
 }
 
 fn base_data(full: &db::ArticleFull, paragraphs: Vec<String>) -> ReaderArticle {
+    let image = full
+        .image_path
+        .as_ref()
+        .and_then(|p| {
+            std::fs::read(crate::refresh::data_dir().join("images").join(p)).ok()
+        })
+        .map(|b| {
+            use base64::{engine::general_purpose::STANDARD, Engine as _};
+            format!("data:image/jpeg;base64,{}", STANDARD.encode(b))
+        });
     ReaderArticle {
         id: full.id,
         url: full.url.clone(),
@@ -68,6 +79,7 @@ fn base_data(full: &db::ArticleFull, paragraphs: Vec<String>) -> ReaderArticle {
         byline: full.byline.clone(),
         paragraphs,
         saved: full.saved,
+        image,
     }
 }
 
@@ -127,6 +139,7 @@ pub fn fetch_and_store(id: i64) -> Result<(Vec<String>, Option<String>), String>
         .map(|b| b.trim().to_string())
         .filter(|b| !b.is_empty());
     let _ = db::with_conn(|c| db::save_content(c, id, &text, byline.as_deref()));
+    crate::refresh::ensure_image(id, &full.url);
     Ok((paragraphs, byline))
 }
 

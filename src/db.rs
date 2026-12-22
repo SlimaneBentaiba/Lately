@@ -454,12 +454,13 @@ pub struct ArticleFull {
     pub content: Option<String>,
     pub byline: Option<String>,
     pub saved: bool,
+    pub image_path: Option<String>,
 }
 
 pub fn article_full(conn: &Connection, id: i64) -> Result<Option<ArticleFull>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT a.id, a.url, a.title, a.excerpt, a.source_name, s.name, a.published_at, a.content, a.byline, a.saved
+            "SELECT a.id, a.url, a.title, a.excerpt, a.source_name, s.name, a.published_at, a.content, a.byline, a.saved, a.image_path
              FROM articles a JOIN sections s ON s.id = a.section_id
              WHERE a.id = ?1",
         )
@@ -477,6 +478,7 @@ pub fn article_full(conn: &Connection, id: i64) -> Result<Option<ArticleFull>, S
             content: r.get(7).map_err(es)?,
             byline: r.get(8).map_err(es)?,
             saved: r.get::<_, i64>(9).map_err(es)? != 0,
+            image_path: r.get(10).map_err(es)?,
         })),
         None => Ok(None),
     }
@@ -538,6 +540,13 @@ pub fn set_image_tried(conn: &Connection, id: i64) -> Result<(), String> {
         params![id],
     )
     .map_err(es)?;
+    Ok(())
+}
+
+/// Forget all cached images so they are downloaded again with the current rules.
+pub fn reset_images(conn: &Connection) -> Result<(), String> {
+    conn.execute("UPDATE articles SET image_path = NULL, image_tried = 0", [])
+        .map_err(es)?;
     Ok(())
 }
 
