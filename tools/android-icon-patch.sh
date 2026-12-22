@@ -25,7 +25,7 @@ done
 
 # Adaptive icon (Android 8+): black background, logo foreground.
 mkdir -p "$res/mipmap-anydpi-v26" "$res/drawable"
-cp "$src/ic_launcher.xml" "$res/mipmap-anydpi-v26/ic_launcher.xml"
+cp "$src/mipmap-anydpi-v26/ic_launcher.xml" "$res/mipmap-anydpi-v26/ic_launcher.xml"
 cp "$src/ic_launcher_background.xml" "$res/drawable/ic_launcher_background.xml"
 
 # Rebuild the APK with the new resources.
