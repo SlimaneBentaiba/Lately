@@ -1,12 +1,19 @@
+mod ai;
+mod brief;
 mod db;
 mod feeds;
 mod images;
 mod reader;
 mod refresh;
+mod scoring;
+mod settings;
+mod translate;
 
 use dioxus::prelude::*;
 use reader::ReaderData;
 use refresh::{Card, HomeData, SectionCount, SectionData};
+use settings::SettingsForm;
+use std::collections::HashMap;
 
 const MAIN_CSS: Asset = asset!("/assets/main.css");
 
@@ -27,11 +34,37 @@ enum Screen {
     Home,
     Section(i64),
     Reader(i64),
+    Settings,
+}
+
+#[derive(Clone, PartialEq, Debug, Default)]
+struct TranslateUi {
+    active: bool,
+    busy: bool,
+    error: Option<String>,
+    map: HashMap<String, String>,
+}
+
+#[derive(Clone, PartialEq, Debug, Default)]
+struct SummaryUi {
+    open: HashMap<String, bool>,
+    busy: HashMap<String, bool>,
+    text: HashMap<String, String>,
+    error: HashMap<String, String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum BriefJob {
+    Home,
+    Section(i64),
+    Reader(i64),
 }
 
 fn main() {
     dioxus::launch(App);
 }
+
+// ---------- Feed refresh and navigation ----------
 
 /// Run the feed refresh on a worker thread and store the result in `state`.
 fn start_worker(mut state: Signal<HomeData, SyncStorage>) {
@@ -176,6 +209,7 @@ fn after_shown(
         Screen::Home => reload_home(home),
         Screen::Section(id) => load_section(id, String::new(), section),
         Screen::Reader(_) => {}
+        Screen::Settings => {}
     }
 }
 
@@ -205,6 +239,8 @@ fn install_back_listener(
         let _ = (trail, home, section);
     }
 }
+
+// ---------- Reader ----------
 
 fn open_article(
     id: i64,
@@ -240,6 +276,19 @@ fn open_article(
     }
 }
 
+fn article_text_for_feedback(id: i64) -> String {
+    match db::with_conn(|c| db::article_full(c, id)) {
+        Ok(Some(f)) => format!(
+            "{} {} {} {}",
+            f.title,
+            f.excerpt,
+            f.section_name,
+            f.content.unwrap_or_default()
+        ),
+        _ => String::new(),
+    }
+}
+
 fn toggle_save(id: i64, mut reader_sig: Signal<ReaderData, SyncStorage>) {
     let new_saved = {
         let r = reader_sig.read();
@@ -252,23 +301,287 @@ fn toggle_save(id: i64, mut reader_sig: Signal<ReaderData, SyncStorage>) {
     if let Some(a) = reader_sig.write().article.as_mut() {
         a.saved = new_saved;
     }
+    if new_saved {
+        let text = article_text_for_feedback(id);
+        if !text.is_empty() {
+            scoring::adjust_for_text(&text, 1.0);
+        }
+    }
 }
+
+fn not_interested(
+    id: i64,
+    trail: Signal<Vec<Screen>>,
+    home: Signal<HomeData, SyncStorage>,
+    section: Signal<SectionData, SyncStorage>,
+) {
+    let text = article_text_for_feedback(id);
+    if !text.is_empty() {
+        scoring::adjust_for_text(&text, -1.0);
+    }
+    let _ = db::with_conn(|c| db::mark_read(c, id));
+    back_pressed(trail, home, section);
+}
+
+// ---------- Briefs and summaries ----------
+
+fn summary_view(ui: &SummaryUi, key: &str) -> (bool, bool, Option<String>, Option<String>) {
+    (
+        ui.open.get(key).copied().unwrap_or(false),
+        ui.busy.get(key).copied().unwrap_or(false),
+        ui.text.get(key).cloned(),
+        ui.error.get(key).cloned(),
+    )
+}
+
+fn toggle_brief(ui_key: String, mut summaries: Signal<SummaryUi, SyncStorage>, job: BriefJob) {
+    let is_busy = summaries.read().busy.get(&ui_key).copied().unwrap_or(false);
+    if is_busy {
+        return;
+    }
+    let is_open = summaries.read().open.get(&ui_key).copied().unwrap_or(false);
+    if is_open {
+        summaries.write().open.insert(ui_key, false);
+        return;
+    }
+    let has_text = summaries.read().text.contains_key(&ui_key);
+    {
+        let mut s = summaries.write();
+        s.open.insert(ui_key.clone(), true);
+        s.error.remove(&ui_key);
+        if !has_text {
+            s.busy.insert(ui_key.clone(), true);
+        }
+    }
+    if has_text {
+        return;
+    }
+    std::thread::spawn(move || {
+        let res = match job {
+            BriefJob::Home => brief::brief_home(),
+            BriefJob::Section(id) => brief::brief_section(id),
+            BriefJob::Reader(id) => brief::reader_summary(id),
+        };
+        let mut s = summaries.write();
+        s.busy.insert(ui_key.clone(), false);
+        match res {
+            Ok(text) => {
+                s.text.insert(ui_key.clone(), text);
+                s.error.remove(&ui_key);
+            }
+            Err(e) => {
+                s.error.insert(ui_key.clone(), e);
+            }
+        }
+    });
+}
+
+fn brief_box(
+    open: bool,
+    busy: bool,
+    text: Option<String>,
+    err: Option<String>,
+    extra_class: &str,
+) -> Element {
+    if !open {
+        return rsx! {};
+    }
+    let class = if extra_class.is_empty() {
+        "brief-box".to_string()
+    } else {
+        format!("brief-box {extra_class}")
+    };
+    if busy {
+        return rsx! { div { class: "{class}", "Writing…" } };
+    }
+    if let Some(e) = err {
+        return rsx! { div { class: "{class} brief-err", "{e}" } };
+    }
+    if let Some(t) = text {
+        return rsx! { div { class: "{class}", "{t}" } };
+    }
+    rsx! { div { class: "{class}", "Writing…" } }
+}
+
+// ---------- Translate button ----------
+
+const BRIDGE_JS: &str = r#"
+(function () {
+  var visible = new Map();
+  window.__latelyVisible = visible;
+  window.__latelyArm = null;
+  var io = new IntersectionObserver(function (entries) {
+    entries.forEach(function (e) {
+      var k = e.target.getAttribute('data-tblock');
+      if (!k) return;
+      if (e.isIntersecting) { visible.set(k, e.target); } else { visible.delete(k); }
+    });
+  }, { threshold: 0.15 });
+  var scan = function () {
+    document.querySelectorAll('[data-tblock]').forEach(function (el) {
+      if (!el.__latelyObs) { el.__latelyObs = true; io.observe(el); }
+    });
+  };
+  new MutationObserver(scan).observe(document.documentElement, { childList: true, subtree: true });
+  scan();
+  window.addEventListener('scroll', function () {
+    if (window.__latelyArm !== null && Math.abs(window.scrollY - window.__latelyArm) > 90) {
+      window.__latelyArm = null;
+      dioxus.send('scrolled');
+    }
+  }, { passive: true });
+})();
+await new Promise(function () {});
+"#;
+
+const VISIBLE_JS: &str = r#"
+(function () {
+  var out = [];
+  var vis = window.__latelyVisible;
+  if (vis) {
+    vis.forEach(function (el, k) {
+      var t = (el.textContent || '').trim();
+      if (t) out.push({ key: k, text: t });
+    });
+  }
+  window.__latelyArm = window.scrollY;
+  return out;
+})()
+"#;
+
+const DISARM_JS: &str = "window.__latelyArm = null;";
+
+fn reset_translate(mut ui: Signal<TranslateUi, SyncStorage>) {
+    {
+        let mut u = ui.write();
+        u.active = false;
+        u.busy = false;
+        u.error = None;
+    }
+    let _ = document::eval(DISARM_JS);
+}
+
+/// Listen for scroll-away events from the page script.
+fn install_translate_bridge(ui: Signal<TranslateUi, SyncStorage>) {
+    spawn(async move {
+        let mut eval = document::eval(BRIDGE_JS);
+        while let Ok(msg) = eval.recv::<String>().await {
+            if msg == "scrolled" {
+                reset_translate(ui);
+            }
+        }
+    });
+}
+
+fn translate_toggle(mut ui: Signal<TranslateUi, SyncStorage>) {
+    let (active, busy) = {
+        let u = ui.read();
+        (u.active, u.busy)
+    };
+    if active || busy {
+        reset_translate(ui);
+        return;
+    }
+    {
+        let mut u = ui.write();
+        u.busy = true;
+        u.error = None;
+    }
+    spawn(async move {
+        let res = document::eval(VISIBLE_JS).join::<serde_json::Value>().await;
+        let blocks = match res {
+            Ok(v) => translate::blocks_from_json(&v),
+            Err(_) => Vec::new(),
+        };
+        if blocks.is_empty() {
+            let mut u = ui.write();
+            u.busy = false;
+            u.error = Some("Nothing to translate here.".to_string());
+            let _ = document::eval(DISARM_JS);
+            return;
+        }
+        let cached = translate::cached(&blocks);
+        let missing: Vec<translate::RawBlock> = blocks
+            .iter()
+            .filter(|b| !cached.contains_key(&b.key))
+            .map(|b| translate::RawBlock {
+                key: b.key.clone(),
+                text: b.text.clone(),
+            })
+            .collect();
+        {
+            let mut u = ui.write();
+            u.map.extend(cached);
+            if missing.is_empty() {
+                u.busy = false;
+                u.active = true;
+                u.error = None;
+            }
+        }
+        if missing.is_empty() {
+            return;
+        }
+        std::thread::spawn(move || {
+            let res = translate::translate_blocks(&missing);
+            let mut u = ui.write();
+            u.busy = false;
+            match res {
+                Ok(map) => {
+                    u.map.extend(map);
+                    u.active = true;
+                    u.error = None;
+                }
+                Err(e) => {
+                    u.error = Some(e);
+                }
+            }
+        });
+    });
+}
+
+fn block_text(key: &str, english: &str, tr: &TranslateUi) -> (String, &'static str) {
+    if tr.active {
+        if let Some(ar) = tr.map.get(key) {
+            return (ar.clone(), "rtl");
+        }
+    }
+    (english.to_string(), "ltr")
+}
+
+// ---------- Screens ----------
 
 fn lead_story(
     card: Card,
     trail: Signal<Vec<Screen>>,
     reader_sig: Signal<ReaderData, SyncStorage>,
+    tr: TranslateUi,
 ) -> Element {
     let id = card.id;
     let image = card.image.clone();
+    let hk = format!("a{}:h", card.id);
+    let dk = format!("a{}:d", card.id);
+    let (title, hdir) = block_text(&hk, &card.title, &tr);
+    let (deck, ddir) = block_text(&dk, &card.excerpt, &tr);
     rsx! {
         article {
             class: "lead tappable",
             onclick: move |_| open_article(id, trail, reader_sig),
             div { class: "kicker", "{card.section}" }
-            h2 { class: "lead-headline", "{card.title}" }
+            h2 {
+                class: "lead-headline",
+                "data-tblock": "{hk}",
+                dir: "{hdir}",
+                lang: if hdir == "rtl" { "ar" } else { "en" },
+                "{title}"
+            }
             if !card.excerpt.is_empty() {
-                p { class: "deck", "{card.excerpt}" }
+                p {
+                    class: "deck",
+                    "data-tblock": "{dk}",
+                    dir: "{ddir}",
+                    lang: if ddir == "rtl" { "ar" } else { "en" },
+                    "{deck}"
+                }
             }
             if let Some(src) = image {
                 figure { class: "lead-figure",
@@ -285,6 +598,7 @@ fn brief_story(
     card: Card,
     trail: Signal<Vec<Screen>>,
     reader_sig: Signal<ReaderData, SyncStorage>,
+    tr: TranslateUi,
 ) -> Element {
     let id = card.id;
     let image = card.image.clone();
@@ -293,6 +607,10 @@ fn brief_story(
     } else {
         "brief no-image tappable"
     };
+    let hk = format!("a{}:h", card.id);
+    let dk = format!("a{}:d", card.id);
+    let (title, hdir) = block_text(&hk, &card.title, &tr);
+    let (deck, ddir) = block_text(&dk, &card.excerpt, &tr);
     rsx! {
         article {
             class: "{class}",
@@ -302,9 +620,21 @@ fn brief_story(
             }
             div { class: "brief-text",
                 div { class: "kicker", "{card.section}" }
-                h3 { class: "brief-headline", "{card.title}" }
+                h3 {
+                    class: "brief-headline",
+                    "data-tblock": "{hk}",
+                    dir: "{hdir}",
+                    lang: if hdir == "rtl" { "ar" } else { "en" },
+                    "{title}"
+                }
                 if !card.excerpt.is_empty() {
-                    p { class: "deck", "{card.excerpt}" }
+                    p {
+                        class: "deck",
+                        "data-tblock": "{dk}",
+                        dir: "{ddir}",
+                        lang: if ddir == "rtl" { "ar" } else { "en" },
+                        "{deck}"
+                    }
                 }
                 div { class: "meta", "{card.source} · {card.time_label}" }
             }
@@ -341,7 +671,13 @@ fn section_page(
     sec: SectionData,
     trail: Signal<Vec<Screen>>,
     reader_sig: Signal<ReaderData, SyncStorage>,
+    tr: TranslateUi,
+    summaries: Signal<SummaryUi, SyncStorage>,
 ) -> Element {
+    let key = format!("section:{}", sec.section_id);
+    let (open, busy, text, err) = summary_view(&summaries(), &key);
+    let key_btn = key.clone();
+    let section_id = sec.section_id;
     rsx! {
         main { class: "section-page",
             div { class: "section-head",
@@ -349,6 +685,16 @@ fn section_page(
                 h2 { class: "section-title", "{sec.name}" }
             }
             div { class: "rule-double" }
+            div { class: "brief-bar",
+                button {
+                    class: "action-btn",
+                    r#type: "button",
+                    disabled: busy,
+                    onclick: move |_| toggle_brief(key_btn.clone(), summaries, BriefJob::Section(section_id)),
+                    if open { "Hide brief" } else { "Brief" }
+                }
+            }
+            {brief_box(open, busy, text, err, "")}
             if sec.loading && sec.cards.is_empty() {
                 div { class: "loading", "Loading stories…" }
             } else if sec.cards.is_empty() {
@@ -356,7 +702,7 @@ fn section_page(
             } else {
                 div { class: "briefs section-list",
                     for card in sec.cards.clone() {
-                        {brief_story(card, trail, reader_sig)}
+                        {brief_story(card, trail, reader_sig, tr.clone())}
                     }
                 }
             }
@@ -367,6 +713,11 @@ fn section_page(
 fn reader_page(
     rd: ReaderData,
     reader_sig: Signal<ReaderData, SyncStorage>,
+    tr: TranslateUi,
+    summaries: Signal<SummaryUi, SyncStorage>,
+    trail: Signal<Vec<Screen>>,
+    home: Signal<HomeData, SyncStorage>,
+    section: Signal<SectionData, SyncStorage>,
 ) -> Element {
     let Some(a) = rd.article.clone() else {
         return rsx! { div { class: "empty", "Article not found." } };
@@ -382,18 +733,46 @@ fn reader_page(
         "Full text is not available. Open the original page.".to_string()
     });
     let extra_note = rd.note.clone();
+
+    let hk = format!("a{}:h", a.id);
+    let dk = format!("a{}:d", a.id);
+    let (title, hdir) = block_text(&hk, &a.title, &tr);
+    let (excerpt, edir) = block_text(&dk, &a.excerpt, &tr);
+    let mut paras: Vec<(String, String, &'static str)> = Vec::new();
+    for (i, p) in a.paragraphs.iter().enumerate() {
+        let pk = format!("a{}:p{}", a.id, i);
+        let (t, d) = block_text(&pk, p, &tr);
+        paras.push((pk, t, d));
+    }
+
+    let sum_key = format!("reader:{}", a.id);
+    let (sum_open, sum_busy, sum_text, sum_err) = summary_view(&summaries(), &sum_key);
+    let sum_key_btn = sum_key.clone();
+
     rsx! {
         main { class: "reader",
             div { class: "kicker", "{a.section}" }
-            h2 { class: "reader-headline", "{a.title}" }
+            h2 {
+                class: "reader-headline",
+                "data-tblock": "{hk}",
+                dir: "{hdir}",
+                lang: if hdir == "rtl" { "ar" } else { "en" },
+                "{title}"
+            }
             div { class: "reader-byline", "{byline_line}" }
             div { class: "rule-thin" }
+            {brief_box(sum_open, sum_busy, sum_text, sum_err, "reader-summary")}
             if rd.loading {
                 div { class: "loading", "Opening article…" }
             } else if has_text {
                 div { class: "reader-body", lang: "en",
-                    for p in a.paragraphs.clone() {
-                        p { "{p}" }
+                    for (pk, pt, pd) in paras {
+                        p {
+                            "data-tblock": "{pk}",
+                            dir: "{pd}",
+                            lang: if pd == "rtl" { "ar" } else { "en" },
+                            "{pt}"
+                        }
                     }
                 }
                 if let Some(n) = extra_note {
@@ -401,7 +780,13 @@ fn reader_page(
                 }
             } else {
                 if !a.excerpt.is_empty() {
-                    p { class: "deck reader-excerpt", "{a.excerpt}" }
+                    p {
+                        class: "deck reader-excerpt",
+                        "data-tblock": "{dk}",
+                        dir: "{edir}",
+                        lang: if edir == "rtl" { "ar" } else { "en" },
+                        "{excerpt}"
+                    }
                 }
                 div { class: "notice reader-note", "{note}" }
             }
@@ -416,6 +801,19 @@ fn reader_page(
                 button {
                     class: "action-btn",
                     r#type: "button",
+                    onclick: move |_| not_interested(a_id, trail, home, section),
+                    "Not interested"
+                }
+                button {
+                    class: "action-btn",
+                    r#type: "button",
+                    disabled: sum_busy,
+                    onclick: move |_| toggle_brief(sum_key_btn.clone(), summaries, BriefJob::Reader(a_id)),
+                    if sum_open { "Hide summary" } else { "Summarize" }
+                }
+                button {
+                    class: "action-btn",
+                    r#type: "button",
                     onclick: move |_| reader::open_url(&url),
                     "Open original"
                 }
@@ -424,15 +822,272 @@ fn reader_page(
     }
 }
 
+// ---------- Settings ----------
+
+fn test_ai(mut form: Signal<SettingsForm, SyncStorage>) {
+    let g = form.read().clone();
+    if g.test_busy {
+        return;
+    }
+    let base = g.base_url.trim().to_string();
+    let model = g.model.trim().to_string();
+    let key = g.api_key.trim().to_string();
+    if base.is_empty() || model.is_empty() || key.is_empty() {
+        form.write().test_status = Some("Fill base URL, model and API key first.".to_string());
+        return;
+    }
+    {
+        let mut f = form.write();
+        f.test_busy = true;
+        f.test_status = None;
+    }
+    std::thread::spawn(move || {
+        let cfg = ai::AiConfig {
+            base_url: base,
+            model,
+            api_key: key,
+        };
+        let res = ai::test_connection(&cfg);
+        let mut f = form.write();
+        f.test_busy = false;
+        f.test_status = Some(match res {
+            Ok(()) => "Connection OK.".to_string(),
+            Err(e) => e.user_message(),
+        });
+    });
+}
+
+fn preset_chip(p: &'static ai::Preset, mut form: Signal<SettingsForm, SyncStorage>) -> Element {
+    let id = p.id.to_string();
+    let label = p.label;
+    let selected = form.read().preset == p.id;
+    rsx! {
+        button {
+            class: if selected { "chip chip-on" } else { "chip" },
+            r#type: "button",
+            onclick: move |_| {
+                let mut g = form.write();
+                g.preset = id.clone();
+                if let Some((base, model)) = settings::preset_defaults(&id) {
+                    if !base.is_empty() {
+                        g.base_url = base.to_string();
+                    }
+                    if !model.is_empty() {
+                        g.model = model.to_string();
+                    }
+                }
+            },
+            "{label}"
+        }
+    }
+}
+
+fn interest_row(
+    idx: usize,
+    topic: String,
+    weight: String,
+    mut form: Signal<SettingsForm, SyncStorage>,
+) -> Element {
+    rsx! {
+        div { class: "interest-row",
+            input {
+                r#type: "text",
+                class: "field-input",
+                autocomplete: "off",
+                spellcheck: "false",
+                aria_label: "Topic or keyword",
+                value: "{topic}",
+                oninput: move |e| {
+                    let mut g = form.write();
+                    if let Some(r) = g.interests.get_mut(idx) {
+                        r.topic = e.value();
+                    }
+                }
+            }
+            input {
+                r#type: "number",
+                class: "field-input",
+                inputmode: "decimal",
+                min: "0.1",
+                max: "5",
+                step: "0.1",
+                aria_label: "Weight",
+                value: "{weight}",
+                oninput: move |e| {
+                    let mut g = form.write();
+                    if let Some(r) = g.interests.get_mut(idx) {
+                        r.weight = e.value();
+                    }
+                }
+            }
+            button {
+                class: "row-btn",
+                r#type: "button",
+                aria_label: "Remove interest",
+                onclick: move |_| {
+                    let mut g = form.write();
+                    if idx < g.interests.len() {
+                        g.interests.remove(idx);
+                    }
+                },
+                "×"
+            }
+        }
+    }
+}
+
+#[component]
+fn SettingsScreen() -> Element {
+    let mut form = use_signal_sync(SettingsForm::load);
+    let f = form();
+    rsx! {
+        main { class: "settings",
+            div { class: "section-head",
+                div { class: "kicker", "Lately" }
+                h2 { class: "section-title", "Settings" }
+            }
+            div { class: "rule-double" }
+
+            h3 { class: "settings-h", "AI provider" }
+            p { class: "settings-note",
+                "One key works for any OpenAI-compatible provider. The key stays on this device."
+            }
+            div { class: "preset-row",
+                for p in ai::PRESETS.iter() {
+                    {preset_chip(p, form)}
+                }
+            }
+            label { class: "field",
+                span { class: "field-label", "Base URL" }
+                input {
+                    r#type: "url",
+                    class: "field-input",
+                    autocomplete: "off",
+                    spellcheck: "false",
+                    value: "{f.base_url}",
+                    oninput: move |e| form.write().base_url = e.value(),
+                }
+            }
+            label { class: "field",
+                span { class: "field-label", "Model" }
+                input {
+                    r#type: "text",
+                    class: "field-input",
+                    autocomplete: "off",
+                    spellcheck: "false",
+                    value: "{f.model}",
+                    oninput: move |e| form.write().model = e.value(),
+                }
+            }
+            label { class: "field",
+                span { class: "field-label", "API key" }
+                input {
+                    r#type: "password",
+                    class: "field-input",
+                    autocomplete: "off",
+                    spellcheck: "false",
+                    value: "{f.api_key}",
+                    oninput: move |e| form.write().api_key = e.value(),
+                }
+            }
+            label { class: "field",
+                span { class: "field-label", "Translation model (optional)" }
+                input {
+                    r#type: "text",
+                    class: "field-input",
+                    autocomplete: "off",
+                    spellcheck: "false",
+                    placeholder: "Same as the model above",
+                    value: "{f.translate_model}",
+                    oninput: move |e| form.write().translate_model = e.value(),
+                }
+            }
+            div { class: "settings-actions",
+                button {
+                    class: "action-btn",
+                    r#type: "button",
+                    disabled: f.test_busy,
+                    onclick: move |_| test_ai(form),
+                    if f.test_busy { "Testing…" } else { "Test" }
+                }
+                if let Some(t) = f.test_status.clone() {
+                    span { class: "status-text", "{t}" }
+                }
+            }
+
+            h3 { class: "settings-h", "Interests" }
+            p { class: "settings-note",
+                "Topics and keywords used to score stories. Higher weight means more important."
+            }
+            for (idx, row) in f.interests.iter().enumerate() {
+                {interest_row(idx, row.topic.clone(), row.weight.clone(), form)}
+            }
+            div { class: "settings-actions",
+                button {
+                    class: "action-btn",
+                    r#type: "button",
+                    onclick: move |_| {
+                        form.write().interests.push(settings::InterestRow {
+                            topic: String::new(),
+                            weight: "1.0".to_string(),
+                        });
+                    },
+                    "Add interest"
+                }
+            }
+            label { class: "field",
+                span { class: "field-label", "Worth your interest at score (0 to 10)" }
+                input {
+                    r#type: "number",
+                    class: "field-input",
+                    inputmode: "decimal",
+                    min: "0",
+                    max: "10",
+                    step: "0.5",
+                    value: "{f.threshold}",
+                    oninput: move |e| form.write().threshold = e.value(),
+                }
+            }
+
+            div { class: "rule-thin" }
+            div { class: "settings-actions",
+                button {
+                    class: "action-btn",
+                    r#type: "button",
+                    onclick: move |_| {
+                        let g = form();
+                        settings::save(&g);
+                        form.write().save_status = Some("Saved.".to_string());
+                    },
+                    "Save settings"
+                }
+                if let Some(s) = f.save_status.clone() {
+                    span { class: "status-text", "{s}" }
+                }
+            }
+        }
+    }
+}
+
+// ---------- App ----------
+
 #[component]
 fn App() -> Element {
     let mut theme = use_signal(|| Theme::Paper);
     let home = use_signal_sync(HomeData::loading);
     let section = use_signal_sync(|| SectionData::loading(0, String::new()));
     let reader_sig = use_signal_sync(ReaderData::empty);
+    let translate_ui = use_signal_sync(TranslateUi::default);
+    let summaries = use_signal_sync(SummaryUi::default);
     let trail = use_signal(|| vec![Screen::Home]);
     use_hook(move || start_worker(home));
     use_hook(move || install_back_listener(trail, home, section));
+    use_hook(move || install_translate_bridge(translate_ui));
+    // Turning off translation when the screen changes.
+    use_effect(move || {
+        let _ = trail.read();
+        reset_translate(translate_ui);
+    });
 
     let font_css = format!(
         "@font-face {{ font-family: 'UnifrakturMaguntia'; src: url('{FONT_MASTHEAD}') format('truetype'); font-weight: 400; font-style: normal; font-display: swap; }}\n\
@@ -444,9 +1099,12 @@ fn App() -> Element {
 
     let screen = trail.read().last().cloned().unwrap_or(Screen::Home);
     let is_home = screen == Screen::Home;
+    let show_translate = screen != Screen::Settings;
     let home_data = home();
     let sec_data = section();
     let rd = reader_sig();
+    let tr = translate_ui();
+    let sums = summaries();
     let current_theme = theme();
     let theme_attr = match current_theme {
         Theme::Paper => "paper",
@@ -468,6 +1126,9 @@ fn App() -> Element {
         (None, true) => Some("Refreshing…".to_string()),
         _ => None,
     };
+    let (brief_open, brief_busy, brief_text, brief_err) = summary_view(&sums, "home");
+    let tr_on = tr.active;
+    let tr_busy = tr.busy;
 
     rsx! {
         document::Title { "Lately" }
@@ -521,15 +1182,26 @@ fn App() -> Element {
 
                     div { class: "front",
                         main { class: "front-main",
+                            div { class: "brief-bar",
+                                button {
+                                    class: "action-btn",
+                                    r#type: "button",
+                                    disabled: brief_busy,
+                                    onclick: move |_| toggle_brief("home".to_string(), summaries, BriefJob::Home),
+                                    if brief_open { "Hide brief" } else { "Brief" }
+                                }
+                            }
+                            {brief_box(brief_open, brief_busy, brief_text, brief_err, "")}
+
                             if let Some(lead) = home_data.lead.clone() {
-                                {lead_story(lead, trail, reader_sig)}
+                                {lead_story(lead, trail, reader_sig, tr.clone())}
 
                                 if !home_data.briefs.is_empty() {
                                     div { class: "rule-double" }
 
                                     div { class: "briefs",
                                         for card in home_data.briefs.clone() {
-                                            {brief_story(card, trail, reader_sig)}
+                                            {brief_story(card, trail, reader_sig, tr.clone())}
                                         }
                                     }
                                 }
@@ -571,14 +1243,35 @@ fn App() -> Element {
                                     a { class: "inside-row plain", span { "Saved" } }
                                 }
                                 li {
-                                    a { class: "inside-row plain", span { "Settings" } }
+                                    button {
+                                        class: "inside-row plain inside-btn",
+                                        r#type: "button",
+                                        onclick: move |_| navigate(trail, Screen::Settings),
+                                        span { "Settings" }
+                                    }
                                 }
                             }
                         }
                     }
                 },
-                Screen::Section(_) => { section_page(sec_data, trail, reader_sig) },
-                Screen::Reader(_) => { reader_page(rd, reader_sig) },
+                Screen::Section(_) => { section_page(sec_data, trail, reader_sig, tr.clone(), summaries) },
+                Screen::Reader(_) => { reader_page(rd, reader_sig, tr.clone(), summaries, trail, home, section) },
+                Screen::Settings => rsx! { SettingsScreen {} },
+            }
+
+            if show_translate {
+                div { class: "tr-wrap",
+                    if let Some(err) = tr.error.clone() {
+                        span { class: "tr-error", "{err}" }
+                    }
+                    button {
+                        class: if tr_on { "tr-btn tr-on" } else { "tr-btn" },
+                        r#type: "button",
+                        aria_label: "Translate the visible text to Arabic",
+                        onclick: move |_| translate_toggle(translate_ui),
+                        if tr_busy { "…" } else { "AR" }
+                    }
+                }
             }
         }
     }

@@ -1,6 +1,7 @@
 use crate::db::{self, ArticleRow, NewArticle, SourceRow};
 use crate::feeds;
 use crate::images;
+use crate::scoring;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use reqwest::blocking::Client;
 use std::collections::HashMap;
@@ -272,6 +273,13 @@ fn with_section_names(items: &mut [ArticleRow], sections: &[(i64, String)]) {
     }
 }
 
+/// Open the database if it is not open yet.
+pub fn ensure_db() {
+    let dir = data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = db::init(&dir.join("lately.db"));
+}
+
 /// Fetch all feeds, store new articles, rank the top 10 and build the Home data.
 pub fn run() -> HomeData {
     let dir = data_dir();
@@ -344,6 +352,9 @@ pub fn run() -> HomeData {
             Err(_) => any_failed = true,
         }
     }
+
+    // Score unread articles (one AI request when configured, else keyword matching).
+    scoring::score_pending();
 
     let min_published = now - 7 * 86400;
     let section_ids: Vec<i64> = sections.iter().map(|(id, _)| *id).collect();

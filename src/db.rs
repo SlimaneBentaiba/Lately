@@ -82,6 +82,20 @@ CREATE TABLE IF NOT EXISTS article_sources (
     source_id INTEGER NOT NULL,
     PRIMARY KEY (article_id, source_id)
 );
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS translations (
+    block_key TEXT NOT NULL,
+    lang TEXT NOT NULL,
+    target TEXT NOT NULL,
+    PRIMARY KEY (block_key, lang)
+);
+CREATE TABLE IF NOT EXISTS summaries (
+    key TEXT PRIMARY KEY,
+    text TEXT NOT NULL
+);
 ";
 
 static DB: OnceLock<Mutex<Connection>> = OnceLock::new();
@@ -110,6 +124,10 @@ pub fn init(db_path: &Path) -> Result<(), String> {
     // Migrations for databases created by older versions. Ignore "duplicate column".
     let _ = conn.execute("ALTER TABLE articles ADD COLUMN content TEXT", []);
     let _ = conn.execute("ALTER TABLE articles ADD COLUMN byline TEXT", []);
+    let _ = conn.execute(
+        "ALTER TABLE articles ADD COLUMN score_source TEXT NOT NULL DEFAULT ''",
+        [],
+    );
     seed(&conn)?;
     let _ = DB.set(Mutex::new(conn));
     Ok(())
@@ -521,6 +539,163 @@ pub fn set_image_tried(conn: &Connection, id: i64) -> Result<(), String> {
     )
     .map_err(es)?;
     Ok(())
+}
+
+pub fn setting_get(conn: &Connection, key: &str) -> Result<Option<String>, String> {
+    let mut stmt = conn
+        .prepare("SELECT value FROM settings WHERE key = ?1")
+        .map_err(es)?;
+    let mut rows = stmt.query(params![key]).map_err(es)?;
+    match rows.next().map_err(es)? {
+        Some(row) => Ok(Some(row.get(0).map_err(es)?)),
+        None => Ok(None),
+    }
+}
+
+pub fn setting_set(conn: &Connection, key: &str, value: &str) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )
+    .map_err(es)?;
+    Ok(())
+}
+
+pub fn translation_get(
+    conn: &Connection,
+    block_key: &str,
+    lang: &str,
+) -> Result<Option<String>, String> {
+    let mut stmt = conn
+        .prepare("SELECT target FROM translations WHERE block_key = ?1 AND lang = ?2")
+        .map_err(es)?;
+    let mut rows = stmt.query(params![block_key, lang]).map_err(es)?;
+    match rows.next().map_err(es)? {
+        Some(row) => Ok(Some(row.get(0).map_err(es)?)),
+        None => Ok(None),
+    }
+}
+
+pub fn translation_set(
+    conn: &Connection,
+    block_key: &str,
+    lang: &str,
+    target: &str,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO translations (block_key, lang, target) VALUES (?1, ?2, ?3)
+         ON CONFLICT(block_key, lang) DO UPDATE SET target = excluded.target",
+        params![block_key, lang, target],
+    )
+    .map_err(es)?;
+    Ok(())
+}
+
+pub fn summary_get(conn: &Connection, key: &str) -> Result<Option<String>, String> {
+    let mut stmt = conn
+        .prepare("SELECT text FROM summaries WHERE key = ?1")
+        .map_err(es)?;
+    let mut rows = stmt.query(params![key]).map_err(es)?;
+    match rows.next().map_err(es)? {
+        Some(row) => Ok(Some(row.get(0).map_err(es)?)),
+        None => Ok(None),
+    }
+}
+
+pub fn summary_set(conn: &Connection, key: &str, text: &str) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO summaries (key, text) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET text = excluded.text",
+        params![key, text],
+    )
+    .map_err(es)?;
+    Ok(())
+}
+
+pub struct ScoreRow {
+    pub id: i64,
+    pub title: String,
+    pub excerpt: String,
+    pub section_name: String,
+}
+
+/// Unread articles that have no relevance score yet (newest first, at most `limit`).
+pub fn pending_score_articles(
+    conn: &Connection,
+    min_published: i64,
+    limit: i64,
+) -> Result<Vec<ScoreRow>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT a.id, a.title, a.excerpt, s.name
+             FROM articles a JOIN sections s ON s.id = a.section_id
+             WHERE a.read = 0 AND a.published_at >= ?1 AND a.score_source = ''
+             ORDER BY a.published_at DESC
+             LIMIT ?2",
+        )
+        .map_err(es)?;
+    let rows = stmt
+        .query_map(params![min_published, limit], |r| {
+            Ok(ScoreRow {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                excerpt: r.get(2)?,
+                section_name: r.get(3)?,
+            })
+        })
+        .map_err(es)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(es)?);
+    }
+    Ok(out)
+}
+
+pub fn set_score(conn: &Connection, id: i64, score: f64, source: &str) -> Result<(), String> {
+    conn.execute(
+        "UPDATE articles SET score = ?1, score_source = ?2 WHERE id = ?3",
+        params![score, source, id],
+    )
+    .map_err(es)?;
+    Ok(())
+}
+
+/// Clear stored scores so the next refresh scores unread articles again.
+pub fn reset_scores(conn: &Connection) -> Result<(), String> {
+    conn.execute(
+        "UPDATE articles SET score = 0, score_source = '' WHERE read = 0",
+        [],
+    )
+    .map_err(es)?;
+    Ok(())
+}
+
+/// (title, excerpt) of unread articles published after `since`.
+pub fn new_articles_since(
+    conn: &Connection,
+    since: i64,
+    section_id: Option<i64>,
+    limit: i64,
+) -> Result<Vec<(String, String)>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT title, excerpt FROM articles
+             WHERE published_at > ?1 AND read = 0 AND saved = 0
+               AND (?2 IS NULL OR section_id = ?2)
+             ORDER BY published_at DESC
+             LIMIT ?3",
+        )
+        .map_err(es)?;
+    let rows = stmt
+        .query_map(params![since, section_id, limit], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(es)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(es)?);
+    }
+    Ok(out)
 }
 
 /// Drop read articles and unread articles older than 7 days. Saved articles stay.
