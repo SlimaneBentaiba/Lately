@@ -1,0 +1,120 @@
+241: }
+242: 
+243: fn open_section(
+244:     id: i64,
+245:     name: String,
+246:     trail: Signal<Vec<Screen>>,
+247:     section: Signal<SectionData, SyncStorage>,
+248: ) {
+249:     navigate(trail, Screen::Section(id));
+250:     load_section(id, name, section);
+251: }
+252: 
+253: /// Add a screen to the trail. On Android also add a browser history entry so the
+254: /// system back button calls `history.back()`, which sends a popstate event.
+255: fn navigate(mut trail: Signal<Vec<Screen>>, target: Screen) {
+256:     if trail.read().last() == Some(&target) {
+257:         return;
+258:     }
+259:     let depth = {
+260:         let mut t = trail.write();
+261:         t.push(target);
+262:         t.len() - 1
+263:     };
+264:     #[cfg(target_os = "android")]
+265:     {
+266:         let _ = document::eval(&format!(
+267:             "try {{ history.pushState({{ lately: {depth} }}, ''); }} catch (e) {{}}"
+268:         ));
+269:     }
+270:     #[cfg(not(target_os = "android"))]
+271:     {
+272:         let _ = depth;
+273:     }
+274: }
+275: 
+276: fn back_pressed(
+277:     trail: Signal<Vec<Screen>>,
+278:     home: Signal<HomeData, SyncStorage>,
+279:     section: Signal<SectionData, SyncStorage>,
+280: ) {
+281:     #[cfg(target_os = "android")]
+282:     {
+283:         let _ = (trail, home, section);
+284:         let _ = document::eval(
+285:             "if (history.state && typeof history.state.lately === 'number') { history.back(); }",
+286:         );
+287:     }
+288:     #[cfg(not(target_os = "android"))]
+289:     {
+290:         pop_trail(trail, home, section);
+291:     }
+292: }
+293: 
+294: #[cfg(not(target_os = "android"))]
+295: fn pop_trail(
+296:     mut trail: Signal<Vec<Screen>>,
+297:     home: Signal<HomeData, SyncStorage>,
+298:     section: Signal<SectionData, SyncStorage>,
+299: ) {
+300:     if trail.read().len() <= 1 {
+301:         return;
+302:     }
+303:     trail.write().pop();
+304:     let cur = trail.read().last().cloned().unwrap_or(Screen::Home);
+305:     after_shown(cur, home, section);
+306: }
+307: 
+308: #[cfg(target_os = "android")]
+309: fn on_history_back(
+310:     depth: usize,
+311:     mut trail: Signal<Vec<Screen>>,
+312:     home: Signal<HomeData, SyncStorage>,
+313:     section: Signal<SectionData, SyncStorage>,
+314: ) {
+315:     let want = depth + 1;
+316:     if trail.read().len() > want {
+317:         trail.write().truncate(want);
+318:         let cur = trail.read().last().cloned().unwrap_or(Screen::Home);
+319:         after_shown(cur, home, section);
+320:     }
+321: }
+322: 
+323: fn after_shown(
+324:     cur: Screen,
+325:     home: Signal<HomeData, SyncStorage>,
+326:     section: Signal<SectionData, SyncStorage>,
+327: ) {
+328:     match cur {
+329:         Screen::Home => reload_home(home),
+330:         Screen::Section(id) => load_section(id, String::new(), section),
+331:         Screen::Reader(_) => {}
+332:         Screen::Settings => {}
+333:     }
+334: }
+335: 
+336: /// Listen for Android back button presses (they arrive as browser popstate events).
+337: fn install_back_listener(
+338:     trail: Signal<Vec<Screen>>,
+339:     home: Signal<HomeData, SyncStorage>,
+340:     section: Signal<SectionData, SyncStorage>,
+341: ) {
+342:     #[cfg(target_os = "android")]
+343:     {
+344:         spawn(async move {
+345:             let mut eval = document::eval(
+346:                 "window.addEventListener('popstate', function (e) {\
+347:                    var s = e.state;\
+348:                    dioxus.send((s && typeof s.lately === 'number') ? s.lately : 0);\
+349:                  });\
+350:                  await new Promise(function () {});",
+351:             );
+352:             while let Ok(depth) = eval.recv::<usize>().await {
+353:                 on_history_back(depth, trail, home, section);
+354:             }
+355:         });
+356:     }
+357:     #[cfg(not(target_os = "android"))]
+358:     {
+359:         let _ = (trail, home, section);
+360:     }

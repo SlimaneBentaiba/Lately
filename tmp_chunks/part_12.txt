@@ -1,0 +1,112 @@
+1321:                         span { class: "date", "{date_line}" }
+1322:                         if !is_home {
+1323:                             button {
+1324:                                 class: "nav-back",
+1325:                                 r#type: "button",
+1326:                                 aria_label: "Go back",
+1327:                                 onclick: move |_| back_pressed(trail, home, section),
+1328:                                 "Back"
+1329:                             }
+1330:                         }
+1331:                     }
+1332:                     div { class: "rule-major" }
+1333:                 }
+1334: 
+1335:                 match screen {
+1336:                     Screen::Home => rsx! {
+1337:                         div { class: "front",
+1338:                             main { class: "front-main",
+1339:                                 if let Some(n) = notice {
+1340:                                     div { class: "notice", "{n}" }
+1341:                                 }
+1342:                                 div { class: "brief-bar",
+1343:                                     button {
+1344:                                         class: "action-btn",
+1345:                                         r#type: "button",
+1346:                                         disabled: brief_busy,
+1347:                                         onclick: move |_| toggle_brief("home".to_string(), summaries, BriefJob::Home),
+1348:                                         if brief_open { "Hide brief" } else { "Brief" }
+1349:                                     }
+1350:                                 }
+1351:                                 {brief_box(brief_open, brief_busy, brief_text, brief_err, "")}
+1352: 
+1353:                                 if let Some(lead) = home_data.lead.clone() {
+1354:                                     {lead_story(lead, trail, reader_sig, tr.clone())}
+1355: 
+1356:                                     if !home_data.briefs.is_empty() {
+1357:                                         div { class: "briefs",
+1358:                                             for card in home_data.briefs.clone() {
+1359:                                                 {brief_story(card, trail, reader_sig, tr.clone())}
+1360:                                             }
+1361:                                         }
+1362:                                     }
+1363:                                 } else if home_data.loading {
+1364:                                     div { class: "loading", "Loading today's edition…" }
+1365:                                 } else {
+1366:                                     div { class: "empty", "No stories yet. Tap Refresh to try again." }
+1367:                                 }
+1368:                             }
+1369: 
+1370:                             aside { class: "inside",
+1371:                                 h2 { class: "inside-title", "Inside" }
+1372:                                 ul { class: "inside-list",
+1373:                                     li {
+1374:                                         button {
+1375:                                             class: "inside-row inside-btn",
+1376:                                             r#type: "button",
+1377:                                             onclick: move |_| reload_home(home),
+1378:                                             span { "Home" }
+1379:                                         }
+1380:                                     }
+1381:                                     for c in home_data.counts.clone() {
+1382:                                         {section_row(c, trail, section)}
+1383:                                     }
+1384:                                 }
+1385:                                 ul { class: "footer-links",
+1386:                                     li {
+1387:                                         button {
+1388:                                             class: "footer-link",
+1389:                                             r#type: "button",
+1390:                                             disabled: home_data.loading,
+1391:                                             onclick: move |_| spawn_refresh(home),
+1392:                                             if home_data.loading { "Refreshing…" } else { "Refresh" }
+1393:                                         }
+1394:                                     }
+1395:                                     li {
+1396:                                         a { class: "footer-link", span { "Saved" } }
+1397:                                     }
+1398:                                     li {
+1399:                                         button {
+1400:                                             class: "footer-link",
+1401:                                             r#type: "button",
+1402:                                             onclick: move |_| navigate(trail, Screen::Settings),
+1403:                                             span { "Settings" }
+1404:                                         }
+1405:                                     }
+1406:                                 }
+1407:                             }
+1408:                         }
+1409:                     },
+1410:                     Screen::Section(_) => { section_page(sec_data, trail, reader_sig, tr.clone(), summaries) },
+1411:                     Screen::Reader(_) => { reader_page(rd, reader_sig, tr.clone(), summaries, trail, home, section) },
+1412:                     Screen::Settings => rsx! { SettingsScreen {} },
+1413:                 }
+1414:             }
+1415: 
+1416:             if show_translate {
+1417:                 div { class: "tr-wrap",
+1418:                     if let Some(err) = tr.error.clone() {
+1419:                         span { class: "tr-error", "{err}" }
+1420:                     }
+1421:                     button {
+1422:                         class: if tr_on { "tr-btn tr-on" } else { "tr-btn" },
+1423:                         r#type: "button",
+1424:                         aria_label: "Translate the visible text to Arabic",
+1425:                         onclick: move |_| translate_toggle(translate_ui),
+1426:                         if tr_busy { "…" } else { "AR" }
+1427:                     }
+1428:                 }
+1429:             }
+1430:         }
+1431:     }
+1432: }

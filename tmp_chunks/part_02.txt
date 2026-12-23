@@ -1,0 +1,120 @@
+121:     }
+122:     #[cfg(not(target_os = "android"))]
+123:     {
+124:         let _ = theme;
+125:     }
+126: }
+127: 
+128: fn load_theme() -> (Theme, bool) {
+129:     refresh::ensure_db();
+130:     let saved = db::with_conn(|c| db::setting_get(c, "theme"))
+131:         .ok()
+132:         .flatten();
+133:     match Theme::from_setting(saved.as_deref()) {
+134:         Some(t) => (t, true),
+135:         None => (Theme::Paper, false),
+136:     }
+137: }
+138: 
+139: fn save_theme(theme: Theme) {
+140:     let _ = db::with_conn(|c| db::setting_set(c, "theme", theme.setting_value()));
+141: }
+142: 
+143: fn toggle_theme(mut theme: Signal<Theme>) {
+144:     let next = match theme() {
+145:         Theme::Paper => Theme::Night,
+146:         Theme::Night => Theme::Paper,
+147:     };
+148:     theme.set(next);
+149:     save_theme(next);
+150: }
+151: 
+152: #[derive(Clone, PartialEq, Debug)]
+153: enum Screen {
+154:     Home,
+155:     Section(i64),
+156:     Reader(i64),
+157:     Settings,
+158: }
+159: 
+160: #[derive(Clone, PartialEq, Debug, Default)]
+161: struct TranslateUi {
+162:     active: bool,
+163:     busy: bool,
+164:     error: Option<String>,
+165:     map: HashMap<String, String>,
+166: }
+167: 
+168: #[derive(Clone, PartialEq, Debug, Default)]
+169: struct SummaryUi {
+170:     open: HashMap<String, bool>,
+171:     busy: HashMap<String, bool>,
+172:     text: HashMap<String, String>,
+173:     error: HashMap<String, String>,
+174: }
+175: 
+176: #[derive(Clone, Copy, PartialEq, Debug)]
+177: enum BriefJob {
+178:     Home,
+179:     Section(i64),
+180:     Reader(i64),
+181: }
+182: 
+183: fn main() {
+184:     dioxus::launch(App);
+185: }
+186: 
+187: // ---------- Feed refresh and navigation ----------
+188: 
+189: /// Run the feed refresh on a worker thread and store the result in `state`.
+190: fn start_worker(mut state: Signal<HomeData, SyncStorage>) {
+191:     std::thread::spawn(move || {
+192:         let data = refresh::run();
+193:         state.set(data);
+194:     });
+195: }
+196: 
+197: /// Mark `state` as loading and start a feed refresh. Ignore taps while loading.
+198: fn spawn_refresh(mut state: Signal<HomeData, SyncStorage>) {
+199:     let started = {
+200:         let mut s = state.write();
+201:         if s.loading {
+202:             false
+203:         } else {
+204:             s.loading = true;
+205:             true
+206:         }
+207:     };
+208:     if started {
+209:         start_worker(state);
+210:     }
+211: }
+212: 
+213: /// Rebuild Home from the local database only.
+214: fn reload_home(mut home: Signal<HomeData, SyncStorage>) {
+215:     if home.read().loading {
+216:         return;
+217:     }
+218:     std::thread::spawn(move || {
+219:         if let Some(data) = refresh::from_db() {
+220:             home.set(data);
+221:         }
+222:     });
+223: }
+224: 
+225: /// Load the article list of one section.
+226: fn load_section(section_id: i64, name: String, mut section: Signal<SectionData, SyncStorage>) {
+227:     let keep = {
+228:         let s = section.read();
+229:         if s.section_id == section_id {
+230:             s.name.clone()
+231:         } else {
+232:             String::new()
+233:         }
+234:     };
+235:     let title = if name.is_empty() { keep } else { name };
+236:     section.set(SectionData::loading(section_id, title));
+237:     std::thread::spawn(move || {
+238:         let data = refresh::section_data(section_id);
+239:         section.set(data);
+240:     });
