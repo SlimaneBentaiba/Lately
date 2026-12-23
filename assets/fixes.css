@@ -1,0 +1,253 @@
+/* Fixes for splash, masthead centering and the Settings screen. */
+
+:root {
+    --tap-min: 48px;
+}
+
+html,
+body,
+#main {
+    background: #000;
+}
+
+#main {
+    min-height: 100vh;
+}
+
+/* Masthead: centered in the full width, toggle in the right 48px column. */
+.masthead-row {
+    display: grid;
+    grid-template-columns: 48px 1fr 48px;
+    align-items: end;
+    column-gap: 0;
+}
+
+.masthead-row .masthead {
+    grid-column: 2;
+    grid-row: 1;
+    text-align: center;
+    white-space: nowrap;
+}
+
+.masthead-row .theme-toggle {
+    grid-column: 3;
+    grid-row: 1;
+    justify-self: end;
+}
+
+/* Date line: centered in the full width. */
+.date-row {
+    display: grid;
+    grid-template-columns: 48px 1fr 48px;
+    align-items: center;
+    column-gap: 0;
+    margin-top: var(--sp-8);
+    min-height: var(--sp-24);
+}
+
+.date-row .date {
+    grid-column: 2;
+    text-align: center;
+}
+
+
+/* Settings sections. */
+.settings {
+    padding-bottom: calc(var(--sp-48) + 280px);
+    scroll-padding-bottom: 320px;
+}
+
+.settings-section {
+    margin-top: var(--sp-32);
+    padding-top: var(--sp-16);
+    border-top: var(--rule-major) solid var(--rule);
+}
+
+.settings-section > .settings-h:first-child {
+    margin-top: 0;
+}
+
+.settings-step {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-8);
+    margin: var(--sp-24) 0 var(--sp-8);
+    font-family: var(--font-text);
+    font-size: var(--fs-deck);
+    line-height: var(--lh-deck);
+    font-weight: 600;
+    color: var(--text);
+}
+
+.step-num {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    border: var(--rule-hair) solid var(--text);
+    font-size: var(--fs-kicker);
+    line-height: var(--lh-kicker);
+}
+
+/* Provider rows. */
+.provider-list {
+    display: flex;
+    flex-direction: column;
+}
+
+.provider-row {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-12);
+    width: 100%;
+    min-height: 48px;
+    padding: 0 var(--sp-12);
+    border: var(--rule-hair) solid var(--rule);
+    margin-top: -1px;
+    background: transparent;
+    color: var(--text);
+    font-family: var(--font-text);
+    font-size: var(--fs-deck);
+    line-height: var(--lh-deck);
+    text-align: left;
+}
+
+.provider-row:first-child {
+    margin-top: 0;
+}
+
+.provider-row.provider-on {
+    border: var(--rule-major) solid var(--text);
+    font-weight: 600;
+    position: relative;
+    z-index: 1;
+}
+
+.provider-mark {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: 20px;
+    height: 20px;
+    border: var(--rule-hair) solid var(--rule);
+    font-size: var(--fs-kicker);
+    line-height: 1;
+}
+
+.provider-row.provider-on .provider-mark {
+    border-color: var(--text);
+}
+
+/* Inputs: visible label, 1px border, at least 48px tall. */
+.app .field-input {
+    border: var(--rule-hair) solid var(--rule);
+    border-radius: 0;
+    min-height: 48px;
+    scroll-margin-bottom: 320px;
+}
+
+.app .field-input:focus {
+    border-color: var(--text);
+}
+
+.key-row {
+    display: flex;
+    align-items: stretch;
+    gap: var(--sp-8);
+}
+
+.key-row .field-input {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 48px;
+    padding: 0 var(--sp-16);
+    border: var(--rule-hair) solid var(--text);
+    border-radius: 0;
+    background: transparent;
+    color: var(--text);
+    font-family: var(--font-text);
+    font-size: var(--fs-deck);
+    line-height: var(--lh-deck);
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.btn:disabled {
+    opacity: 0.6;
+}
+
+.btn-primary {
+    background: var(--text);
+    color: var(--bg);
+    border-color: var(--text);
+}
+
+.btn-small {
+    padding: 0 var(--sp-12);
+    font-size: var(--fs-meta);
+    line-height: var(--lh-meta);
+}
+
+.link-btn {
+    display: inline-flex;
+    align-items: center;
+    min-height: 48px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: var(--text);
+    font-family: var(--font-text);
+    font-size: var(--fs-meta);
+    line-height: var(--lh-meta);
+    text-decoration: underline;
+    text-align: left;
+}
+
+.saved-key {
+    margin-top: var(--sp-4);
+}
+
+.settings-actions .status-text {
+    flex: 1 1 160px;
+}
+
+/* Interest rows. */
+.interest-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 84px 56px;
+    gap: var(--sp-8);
+    align-items: end;
+    margin-bottom: var(--sp-12);
+}
+
+.interest-row .field {
+    margin-bottom: 0;
+}
+
+.row-remove {
+    font-size: var(--fs-deck);
+}
+
+/* Theme choices. */
+.theme-choices {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-8);
+    margin-top: var(--sp-8);
+}
+
+.source-list {
+    margin: var(--sp-8) 0 0;
+    font-family: var(--font-text);
+    font-size: var(--fs-deck);
+    line-height: var(--lh-deck);
+    color: var(--text-secondary);
+}

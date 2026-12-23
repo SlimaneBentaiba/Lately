@@ -1,0 +1,12 @@
+part_01.txt: lines 1-120
+part_02.txt: lines 121-240
+part_03.txt: lines 241-360
+part_04.txt: lines 361-480
+part_05.txt: lines 481-600
+part_06.txt: lines 601-720
+part_07.txt: lines 721-840
+part_08.txt: lines 841-960
+part_09.txt: lines 961-1080
+part_10.txt: lines 1081-1200
+part_11.txt: lines 1201-1320
+part_12.txt: lines 1321-1432

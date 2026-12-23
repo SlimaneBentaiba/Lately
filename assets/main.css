@@ -200,18 +200,6 @@ html:has(.app[data-theme="night"]) body {
     text-align: left;
 }
 
-.nav-back {
-    flex: none;
-    min-width: var(--tap-min);
-    min-height: var(--tap-min);
-    padding: 0 var(--sp-8);
-    font-family: var(--font-text);
-    font-size: var(--fs-meta);
-    line-height: var(--lh-meta);
-    color: var(--text-secondary);
-    text-align: right;
-}
-
 .masthead-block .rule-major {
     margin-top: var(--sp-16);
 }

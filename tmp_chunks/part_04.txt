@@ -1,0 +1,120 @@
+361: }
+362: 
+363: // ---------- Reader ----------
+364: 
+365: fn open_article(
+366:     id: i64,
+367:     trail: Signal<Vec<Screen>>,
+368:     mut reader_sig: Signal<ReaderData, SyncStorage>,
+369: ) {
+370:     navigate(trail, Screen::Reader(id));
+371:     let _ = db::with_conn(|c| db::mark_read(c, id));
+372:     let data = reader::preview(id);
+373:     let needs_fetch = data.loading;
+374:     reader_sig.set(data);
+375:     if needs_fetch {
+376:         std::thread::spawn(move || {
+377:             let res = reader::fetch_and_store(id);
+378:             let mut r = reader_sig.write();
+379:             r.loading = false;
+380:             match res {
+381:                 Ok((paragraphs, byline)) => {
+382:                     let fresh_image = reader::preview(id).article.and_then(|a| a.image);
+383:                     if let Some(a) = r.article.as_mut() {
+384:                         a.paragraphs = paragraphs;
+385:                         if byline.is_some() {
+386:                             a.byline = byline;
+387:                         }
+388:                         if fresh_image.is_some() {
+389:                             a.image = fresh_image;
+390:                         }
+391:                     }
+392:                     r.note = None;
+393:                 }
+394:                 Err(_) => {
+395:                     r.note =
+396:                         Some("Full text is not available. Open the original page.".to_string());
+397:                 }
+398:             }
+399:         });
+400:     }
+401: }
+402: 
+403: fn article_text_for_feedback(id: i64) -> String {
+404:     match db::with_conn(|c| db::article_full(c, id)) {
+405:         Ok(Some(f)) => format!(
+406:             "{} {} {} {}",
+407:             f.title,
+408:             f.excerpt,
+409:             f.section_name,
+410:             f.content.unwrap_or_default()
+411:         ),
+412:         _ => String::new(),
+413:     }
+414: }
+415: 
+416: fn toggle_save(id: i64, mut reader_sig: Signal<ReaderData, SyncStorage>) {
+417:     let new_saved = {
+418:         let r = reader_sig.read();
+419:         match &r.article {
+420:             Some(a) => !a.saved,
+421:             None => return,
+422:         }
+423:     };
+424:     let _ = db::with_conn(|c| db::set_saved(c, id, new_saved));
+425:     if let Some(a) = reader_sig.write().article.as_mut() {
+426:         a.saved = new_saved;
+427:     }
+428:     if new_saved {
+429:         let text = article_text_for_feedback(id);
+430:         if !text.is_empty() {
+431:             scoring::adjust_for_text(&text, 1.0);
+432:         }
+433:     }
+434: }
+435: 
+436: fn not_interested(
+437:     id: i64,
+438:     trail: Signal<Vec<Screen>>,
+439:     home: Signal<HomeData, SyncStorage>,
+440:     section: Signal<SectionData, SyncStorage>,
+441: ) {
+442:     let text = article_text_for_feedback(id);
+443:     if !text.is_empty() {
+444:         scoring::adjust_for_text(&text, -1.0);
+445:     }
+446:     let _ = db::with_conn(|c| db::mark_read(c, id));
+447:     back_pressed(trail, home, section);
+448: }
+449: 
+450: // ---------- Briefs and summaries ----------
+451: 
+452: fn summary_view(ui: &SummaryUi, key: &str) -> (bool, bool, Option<String>, Option<String>) {
+453:     (
+454:         ui.open.get(key).copied().unwrap_or(false),
+455:         ui.busy.get(key).copied().unwrap_or(false),
+456:         ui.text.get(key).cloned(),
+457:         ui.error.get(key).cloned(),
+458:     )
+459: }
+460: 
+461: fn toggle_brief(ui_key: String, mut summaries: Signal<SummaryUi, SyncStorage>, job: BriefJob) {
+462:     let is_busy = summaries.read().busy.get(&ui_key).copied().unwrap_or(false);
+463:     if is_busy {
+464:         return;
+465:     }
+466:     let is_open = summaries.read().open.get(&ui_key).copied().unwrap_or(false);
+467:     if is_open {
+468:         summaries.write().open.insert(ui_key, false);
+469:         return;
+470:     }
+471:     let has_text = summaries.read().text.contains_key(&ui_key);
+472:     {
+473:         let mut s = summaries.write();
+474:         s.open.insert(ui_key.clone(), true);
+475:         s.error.remove(&ui_key);
+476:         if !has_text {
+477:             s.busy.insert(ui_key.clone(), true);
+478:         }
+479:     }
+480:     if has_text {

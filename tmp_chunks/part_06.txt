@@ -1,0 +1,120 @@
+601:     let (active, busy) = {
+602:         let u = ui.read();
+603:         (u.active, u.busy)
+604:     };
+605:     if active || busy {
+606:         reset_translate(ui);
+607:         return;
+608:     }
+609:     {
+610:         let mut u = ui.write();
+611:         u.busy = true;
+612:         u.error = None;
+613:     }
+614:     spawn(async move {
+615:         let res = document::eval(VISIBLE_JS).join::<serde_json::Value>().await;
+616:         let blocks = match res {
+617:             Ok(v) => translate::blocks_from_json(&v),
+618:             Err(_) => Vec::new(),
+619:         };
+620:         if blocks.is_empty() {
+621:             let mut u = ui.write();
+622:             u.busy = false;
+623:             u.error = Some("Nothing to translate here.".to_string());
+624:             let _ = document::eval(DISARM_JS);
+625:             return;
+626:         }
+627:         let cached = translate::cached(&blocks);
+628:         let missing: Vec<translate::RawBlock> = blocks
+629:             .iter()
+630:             .filter(|b| !cached.contains_key(&b.key))
+631:             .map(|b| translate::RawBlock {
+632:                 key: b.key.clone(),
+633:                 text: b.text.clone(),
+634:             })
+635:             .collect();
+636:         {
+637:             let mut u = ui.write();
+638:             u.map.extend(cached);
+639:             if missing.is_empty() {
+640:                 u.busy = false;
+641:                 u.active = true;
+642:                 u.error = None;
+643:             }
+644:         }
+645:         if missing.is_empty() {
+646:             return;
+647:         }
+648:         std::thread::spawn(move || {
+649:             let res = translate::translate_blocks(&missing);
+650:             let mut u = ui.write();
+651:             u.busy = false;
+652:             match res {
+653:                 Ok(map) => {
+654:                     u.map.extend(map);
+655:                     u.active = true;
+656:                     u.error = None;
+657:                 }
+658:                 Err(e) => {
+659:                     u.error = Some(e);
+660:                 }
+661:             }
+662:         });
+663:     });
+664: }
+665: 
+666: fn block_text(key: &str, english: &str, tr: &TranslateUi) -> (String, &'static str) {
+667:     if tr.active {
+668:         if let Some(ar) = tr.map.get(key) {
+669:             return (ar.clone(), "rtl");
+670:         }
+671:     }
+672:     (english.to_string(), "ltr")
+673: }
+674: 
+675: // ---------- Screens ----------
+676: 
+677: fn lead_story(
+678:     card: Card,
+679:     trail: Signal<Vec<Screen>>,
+680:     reader_sig: Signal<ReaderData, SyncStorage>,
+681:     tr: TranslateUi,
+682: ) -> Element {
+683:     let id = card.id;
+684:     let image = card.image.clone();
+685:     let hk = format!("a{}:h", card.id);
+686:     let dk = format!("a{}:d", card.id);
+687:     let (title, hdir) = block_text(&hk, &card.title, &tr);
+688:     let (deck, ddir) = block_text(&dk, &card.excerpt, &tr);
+689:     rsx! {
+690:         article {
+691:             class: "lead tappable",
+692:             onclick: move |_| open_article(id, trail, reader_sig),
+693:             div { class: "kicker", "{card.section}" }
+694:             h2 {
+695:                 class: "lead-headline",
+696:                 "data-tblock": "{hk}",
+697:                 dir: "{hdir}",
+698:                 lang: if hdir == "rtl" { "ar" } else { "en" },
+699:                 "{title}"
+700:             }
+701:             if !card.excerpt.is_empty() {
+702:                 p {
+703:                     class: "deck clamp",
+704:                     "data-tblock": "{dk}",
+705:                     dir: "{ddir}",
+706:                     lang: if ddir == "rtl" { "ar" } else { "en" },
+707:                     "{deck}"
+708:                 }
+709:             }
+710:             if let Some(src) = image {
+711:                 figure { class: "hero-figure",
+712:                     div { class: "hero-frame",
+713:                         img { src: "{src}", alt: "{card.title}", decoding: "async" }
+714:                     }
+715:                     figcaption { class: "photo-credit", "Photo: {card.source}" }
+716:                 }
+717:             }
+718:             div { class: "meta", "{card.source} · {card.time_label}" }
+719:         }
+720:     }

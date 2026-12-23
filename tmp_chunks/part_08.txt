@@ -1,0 +1,120 @@
+841:         Some(b) => format!("{} · By {} · {}", a.source, b, a.date_label),
+842:         None => format!("{} · {}", a.source, a.date_label),
+843:     };
+844:     let has_text = !a.paragraphs.is_empty();
+845:     let note = rd.note.clone().unwrap_or_else(|| {
+846:         "Full text is not available. Open the original page.".to_string()
+847:     });
+848:     let extra_note = rd.note.clone();
+849: 
+850:     let hk = format!("a{}:h", a.id);
+851:     let dk = format!("a{}:d", a.id);
+852:     let (title, hdir) = block_text(&hk, &a.title, &tr);
+853:     let (excerpt, edir) = block_text(&dk, &a.excerpt, &tr);
+854:     let mut paras: Vec<(String, String, &'static str)> = Vec::new();
+855:     for (i, p) in a.paragraphs.iter().enumerate() {
+856:         let pk = format!("a{}:p{}", a.id, i);
+857:         let (t, d) = block_text(&pk, p, &tr);
+858:         paras.push((pk, t, d));
+859:     }
+860: 
+861:     let sum_key = format!("reader:{}", a.id);
+862:     let (sum_open, sum_busy, sum_text, sum_err) = summary_view(&summaries(), &sum_key);
+863:     let sum_key_btn = sum_key.clone();
+864: 
+865:     rsx! {
+866:         main { class: "reader",
+867:             if let Some(img) = a.image.clone() {
+868:                 figure { class: "hero-figure",
+869:                     div { class: "hero-frame",
+870:                         img { src: "{img}", alt: "{a.title}", decoding: "async" }
+871:                     }
+872:                     figcaption { class: "photo-credit", "Photo: {a.source}" }
+873:                 }
+874:             }
+875:             div { class: "kicker", "{a.section}" }
+876:             h2 {
+877:                 class: "reader-headline",
+878:                 "data-tblock": "{hk}",
+879:                 dir: "{hdir}",
+880:                 lang: if hdir == "rtl" { "ar" } else { "en" },
+881:                 "{title}"
+882:             }
+883:             div { class: "reader-byline", "{byline_line}" }
+884:             {brief_box(sum_open, sum_busy, sum_text, sum_err, "reader-summary")}
+885:             if rd.loading {
+886:                 div { class: "loading", "Opening article…" }
+887:             } else if has_text {
+888:                 div { class: "reader-body", lang: "en",
+889:                     for (pk, pt, pd) in paras {
+890:                         p {
+891:                             "data-tblock": "{pk}",
+892:                             dir: "{pd}",
+893:                             lang: if pd == "rtl" { "ar" } else { "en" },
+894:                             "{pt}"
+895:                         }
+896:                     }
+897:                 }
+898:                 if let Some(n) = extra_note {
+899:                     div { class: "notice reader-note", "{n}" }
+900:                 }
+901:             } else {
+902:                 if !a.excerpt.is_empty() {
+903:                     p {
+904:                         class: "deck reader-excerpt",
+905:                         "data-tblock": "{dk}",
+906:                         dir: "{edir}",
+907:                         lang: if edir == "rtl" { "ar" } else { "en" },
+908:                         "{excerpt}"
+909:                     }
+910:                 }
+911:                 div { class: "notice reader-note", "{note}" }
+912:             }
+913:             div { class: "reader-actions",
+914:                 button {
+915:                     class: "action-btn",
+916:                     r#type: "button",
+917:                     onclick: move |_| toggle_save(a_id, reader_sig),
+918:                     if a.saved { "Saved" } else { "Save" }
+919:                 }
+920:                 button {
+921:                     class: "action-btn",
+922:                     r#type: "button",
+923:                     onclick: move |_| not_interested(a_id, trail, home, section),
+924:                     "Not interested"
+925:                 }
+926:                 button {
+927:                     class: "action-btn",
+928:                     r#type: "button",
+929:                     disabled: sum_busy,
+930:                     onclick: move |_| toggle_brief(sum_key_btn.clone(), summaries, BriefJob::Reader(a_id)),
+931:                     if sum_open { "Hide summary" } else { "Summarize" }
+932:                 }
+933:                 button {
+934:                     class: "action-btn",
+935:                     r#type: "button",
+936:                     onclick: move |_| reader::open_url(&url),
+937:                     "Open original"
+938:                 }
+939:             }
+940:         }
+941:     }
+942: }
+943: 
+944: // ---------- Settings ----------
+945: 
+946: fn test_ai(mut form: Signal<SettingsForm, SyncStorage>) {
+947:     let g = form.read().clone();
+948:     if g.test_busy {
+949:         return;
+950:     }
+951:     let base = g.base_url.trim().to_string();
+952:     let model = g.model.trim().to_string();
+953:     let key = g.api_key.trim().to_string();
+954:     if base.is_empty() || model.is_empty() || key.is_empty() {
+955:         form.write().test_status = Some("Fill base URL, model and API key first.".to_string());
+956:         return;
+957:     }
+958:     {
+959:         let mut f = form.write();
+960:         f.test_busy = true;

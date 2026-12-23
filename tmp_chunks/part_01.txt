@@ -1,0 +1,120 @@
+1: mod ai;
+2: mod brief;
+3: mod db;
+4: mod feeds;
+5: mod images;
+6: mod reader;
+7: mod refresh;
+8: mod scoring;
+9: mod settings;
+10: mod translate;
+11: 
+12: use dioxus::prelude::*;
+13: use reader::ReaderData;
+14: use refresh::{Card, HomeData, SectionCount, SectionData};
+15: use settings::SettingsForm;
+16: use std::collections::HashMap;
+17: 
+18: const MAIN_CSS: Asset = asset!("/assets/main.css");
+19: 
+20: const FONT_MASTHEAD: Asset = asset!("/assets/fonts/UnifrakturMaguntia-Book.ttf");
+21: const FONT_HEADLINE: Asset = asset!("/assets/fonts/playfair-display.ttf");
+22: const FONT_TEXT: Asset = asset!("/assets/fonts/STIXTwoText-Regular.ttf");
+23: const FONT_TEXT_SEMIBOLD: Asset = asset!("/assets/fonts/STIXTwoText-SemiBold.ttf");
+24: 
+25: #[derive(Clone, Copy, PartialEq)]
+26: enum Theme {
+27:     Paper,
+28:     Night,
+29: }
+30: 
+31: impl Theme {
+32:     fn from_setting(v: Option<&str>) -> Option<Theme> {
+33:         match v {
+34:             Some("paper") => Some(Theme::Paper),
+35:             Some("night") => Some(Theme::Night),
+36:             _ => None,
+37:         }
+38:     }
+39: 
+40:     fn setting_value(self) -> &'static str {
+41:         match self {
+42:             Theme::Paper => "paper",
+43:             Theme::Night => "night",
+44:         }
+45:     }
+46: }
+47: 
+48: /// Minimum horizontal/vertical size of a tap target.
+49: #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+50: const TAP_MIN: i32 = 44;
+51: 
+52: /// Match the Android status and navigation bars to the active theme.
+53: fn apply_system_bars(theme: Theme) {
+54:     #[cfg(target_os = "android")]
+55:     {
+56:         use jni::objects::{JObject, JValue};
+57: 
+58:         let (bg, light_icons): (i32, bool) = match theme {
+59:             Theme::Paper => (0xFFE3D1A9u32 as i32, false),
+60:             Theme::Night => (0xFF000000u32 as i32, true),
+61:         };
+62:         let ctx = ndk_context::android_context();
+63:         let Ok(vm) = (unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }) else {
+64:             return;
+65:         };
+66:         let Ok(mut env) = vm.attach_current_thread() else {
+67:             return;
+68:         };
+69:         let activity = unsafe { JObject::from_raw(ctx.context() as jni::sys::jobject) };
+70:         let window = match env
+71:             .call_method(&activity, "getWindow", "()Landroid/view/Window;", &[])
+72:             .and_then(|v| v.l())
+73:         {
+74:             Ok(w) if !w.is_null() => w,
+75:             _ => {
+76:                 let _ = env.exception_clear();
+77:                 return;
+78:             }
+79:         };
+80:         let _ = env.call_method(
+81:             &window,
+82:             "setStatusBarColor",
+83:             "(I)V",
+84:             &[JValue::Int(bg)],
+85:         );
+86:         let _ = env.exception_clear();
+87:         let _ = env.call_method(
+88:             &window,
+89:             "setNavigationBarColor",
+90:             "(I)V",
+91:             &[JValue::Int(bg)],
+92:         );
+93:         let _ = env.exception_clear();
+94:         // Dark icons on Paper, light icons on Night.
+95:         // View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR = 0x2000 (API 23)
+96:         // View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR = 0x10 (API 26)
+97:         if let Ok(decor) = env
+98:             .call_method(&window, "getDecorView", "()Landroid/view/View;", &[])
+99:             .and_then(|v| v.l())
+100:         {
+101:             let mask: i32 = 0x2000 | 0x10;
+102:             if let Ok(vis) = env
+103:                 .call_method(&decor, "getSystemUiVisibility", "()I", &[])
+104:                 .and_then(|v| v.i())
+105:             {
+106:                 let new_vis = if light_icons { vis & !mask } else { vis | mask };
+107:                 let _ = env.call_method(
+108:                     &decor,
+109:                     "setSystemUiVisibility",
+110:                     "(I)V",
+111:                     &[JValue::Int(new_vis)],
+112:                 );
+113:                 let _ = env.exception_clear();
+114:             } else {
+115:                 let _ = env.exception_clear();
+116:             }
+117:         } else {
+118:             let _ = env.exception_clear();
+119:         }
+120:         let _ = TAP_MIN;

@@ -1,0 +1,53 @@
+18: const MAIN_CSS: Asset = asset!("/assets/main.css");
+20: const FONT_MASTHEAD: Asset = asset!("/assets/fonts/UnifrakturMaguntia-Book.ttf");
+21: const FONT_HEADLINE: Asset = asset!("/assets/fonts/playfair-display.ttf");
+22: const FONT_TEXT: Asset = asset!("/assets/fonts/STIXTwoText-Regular.ttf");
+23: const FONT_TEXT_SEMIBOLD: Asset = asset!("/assets/fonts/STIXTwoText-SemiBold.ttf");
+26: enum Theme {
+50: const TAP_MIN: i32 = 44;
+53: fn apply_system_bars(theme: Theme) {
+128: fn load_theme() -> (Theme, bool) {
+139: fn save_theme(theme: Theme) {
+143: fn toggle_theme(mut theme: Signal<Theme>) {
+153: enum Screen {
+161: struct TranslateUi {
+169: struct SummaryUi {
+177: enum BriefJob {
+183: fn main() {
+190: fn start_worker(mut state: Signal<HomeData, SyncStorage>) {
+198: fn spawn_refresh(mut state: Signal<HomeData, SyncStorage>) {
+214: fn reload_home(mut home: Signal<HomeData, SyncStorage>) {
+226: fn load_section(section_id: i64, name: String, mut section: Signal<SectionData, SyncStorage>) {
+243: fn open_section(
+255: fn navigate(mut trail: Signal<Vec<Screen>>, target: Screen) {
+276: fn back_pressed(
+295: fn pop_trail(
+309: fn on_history_back(
+323: fn after_shown(
+337: fn install_back_listener(
+365: fn open_article(
+403: fn article_text_for_feedback(id: i64) -> String {
+416: fn toggle_save(id: i64, mut reader_sig: Signal<ReaderData, SyncStorage>) {
+436: fn not_interested(
+452: fn summary_view(ui: &SummaryUi, key: &str) -> (bool, bool, Option<String>, Option<String>) {
+461: fn toggle_brief(ui_key: String, mut summaries: Signal<SummaryUi, SyncStorage>, job: BriefJob) {
+503: fn brief_box(
+532: const BRIDGE_JS: &str = r#"
+561: const VISIBLE_JS: &str = r#"
+576: const DISARM_JS: &str = "window.__latelyArm = null;";
+578: fn reset_translate(mut ui: Signal<TranslateUi, SyncStorage>) {
+589: fn install_translate_bridge(ui: Signal<TranslateUi, SyncStorage>) {
+600: fn translate_toggle(mut ui: Signal<TranslateUi, SyncStorage>) {
+666: fn block_text(key: &str, english: &str, tr: &TranslateUi) -> (String, &'static str) {
+677: fn lead_story(
+723: fn brief_story(
+760: fn section_row(
+784: fn section_page(
+826: fn reader_page(
+946: fn test_ai(mut form: Signal<SettingsForm, SyncStorage>) {
+979: fn preset_chip(p: &'static ai::Preset, mut form: Signal<SettingsForm, SyncStorage>) -> Element {
+1004: fn interest_row(
+1058: #[component]
+1059: fn SettingsScreen() -> Element {
+1191: #[component]
+1192: fn App() -> Element {

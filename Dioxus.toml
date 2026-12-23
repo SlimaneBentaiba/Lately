@@ -1,5 +1,6 @@
 [application]
 name = "Lately"
+android_main_activity = "android/MainActivity.kt"
 
 [bundle]
 identifier = "com.lately.app"

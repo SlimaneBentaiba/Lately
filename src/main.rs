@@ -7,6 +7,8 @@ mod reader;
 mod refresh;
 mod scoring;
 mod settings;
+mod settings_ui;
+mod shell;
 mod translate;
 
 use dioxus::prelude::*;
@@ -181,7 +183,8 @@ enum BriefJob {
 }
 
 fn main() {
-    dioxus::launch(App);
+    let cfg = shell::platform_config(shell::index_html());
+    dioxus::LaunchBuilder::new().with_cfg(cfg).launch(App);
 }
 
 // ---------- Feed refresh and navigation ----------
@@ -1192,6 +1195,7 @@ fn SettingsScreen() -> Element {
 fn App() -> Element {
     let (initial_theme, saved_theme) = load_theme();
     let mut theme = use_signal(move || initial_theme);
+    use_context_provider(|| theme);
     let mut theme_saved = use_signal(move || saved_theme);
     let home = use_signal_sync(HomeData::loading);
     let section = use_signal_sync(|| SectionData::loading(0, String::new()));
@@ -1243,7 +1247,6 @@ fn App() -> Element {
     );
 
     let screen = trail.read().last().cloned().unwrap_or(Screen::Home);
-    let is_home = screen == Screen::Home;
     let show_translate = screen != Screen::Settings;
     let home_data = home();
     let sec_data = section();
@@ -1288,7 +1291,6 @@ fn App() -> Element {
             name: "viewport",
             content: "width=device-width, initial-scale=1.0, viewport-fit=cover",
         }
-        document::Stylesheet { href: MAIN_CSS }
         style { dangerous_inner_html: "{font_css}" }
 
         div { class: "app", "data-theme": "{theme_attr}",
@@ -1319,15 +1321,6 @@ fn App() -> Element {
                     }
                     div { class: "date-row",
                         span { class: "date", "{date_line}" }
-                        if !is_home {
-                            button {
-                                class: "nav-back",
-                                r#type: "button",
-                                aria_label: "Go back",
-                                onclick: move |_| back_pressed(trail, home, section),
-                                "Back"
-                            }
-                        }
                     }
                     div { class: "rule-major" }
                 }
@@ -1409,7 +1402,7 @@ fn App() -> Element {
                     },
                     Screen::Section(_) => { section_page(sec_data, trail, reader_sig, tr.clone(), summaries) },
                     Screen::Reader(_) => { reader_page(rd, reader_sig, tr.clone(), summaries, trail, home, section) },
-                    Screen::Settings => rsx! { SettingsScreen {} },
+                    Screen::Settings => rsx! { settings_ui::SettingsScreen {} },
                 }
             }
 
