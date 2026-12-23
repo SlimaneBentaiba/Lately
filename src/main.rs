@@ -1247,7 +1247,6 @@ fn App() -> Element {
     );
 
     let screen = trail.read().last().cloned().unwrap_or(Screen::Home);
-    let is_home = screen == Screen::Home;
     let show_translate = screen != Screen::Settings;
     let home_data = home();
     let sec_data = section();
@@ -1322,15 +1321,6 @@ fn App() -> Element {
                     }
                     div { class: "date-row",
                         span { class: "date", "{date_line}" }
-                        if !is_home {
-                            button {
-                                class: "nav-back",
-                                r#type: "button",
-                                aria_label: "Go back",
-                                onclick: move |_| back_pressed(trail, home, section),
-                                "Back"
-                            }
-                        }
                     }
                     div { class: "rule-major" }
                 }

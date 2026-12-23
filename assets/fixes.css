@@ -35,7 +35,7 @@ body,
     justify-self: end;
 }
 
-/* Date line: centered; the Back button keeps its own right column. */
+/* Date line: centered in the full width. */
 .date-row {
     display: grid;
     grid-template-columns: 48px 1fr 48px;
@@ -50,10 +50,6 @@ body,
     text-align: center;
 }
 
-.date-row .nav-back {
-    grid-column: 3;
-    justify-self: end;
-}
 
 /* Settings sections. */
 .settings {
