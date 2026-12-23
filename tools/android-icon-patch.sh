@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Patches the Android project that dx generates, then rebuilds the APK.
+# Android-only helper. Patches the Android project that dx generates, then rebuilds the APK.
 # dx 0.7.10 rewrites res/values/styles.xml and the manifest on every build,
 # so this step runs after `dx build` and re-assembles with Gradle.
 # Usage: bash tools/android-icon-patch.sh [debug|release]
@@ -38,8 +38,8 @@ if [ ! -d "$src" ]; then
   echo "ERROR: icon source folder not found: $src" >&2
   exit 1
 fi
-if [ ! -f tools/scale_icons.py ]; then
-  echo "ERROR: tools/scale_icons.py not found" >&2
+if [ ! -f tools/android-scale-icons.py ]; then
+  echo "ERROR: tools/android-scale-icons.py not found" >&2
   exit 1
 fi
 
@@ -55,7 +55,7 @@ for d in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
   cp "$src/mipmap-$d/ic_launcher.png" "$res/mipmap-$d/ic_launcher.png"
   cp "$src/mipmap-$d/ic_launcher_foreground.png" "$res/mipmap-$d/ic_launcher_foreground.png"
 done
-python3 tools/scale_icons.py "$res"
+python3 tools/android-scale-icons.py "$res"
 
 # Adaptive icon with a black background.
 mkdir -p "$res/mipmap-anydpi-v26" "$res/drawable" "$res/values" "$res/values-v31"

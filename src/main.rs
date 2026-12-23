@@ -3,6 +3,7 @@ mod brief;
 mod db;
 mod feeds;
 mod images;
+mod platform;
 mod reader;
 mod refresh;
 mod scoring;
@@ -19,34 +20,8 @@ use std::collections::HashMap;
 
 const MAIN_CSS: Asset = asset!("/assets/main.css");
 
-/// Desktop-only styles. Compiled out of the Android build.
-#[cfg(not(target_os = "android"))]
-const DESKTOP_CSS: &str = include_str!("../assets/desktop.css");
-
 /// Pseudo section id used by the desktop Saved page.
-#[cfg(not(target_os = "android"))]
 const SAVED_ID: i64 = -1;
-
-/// Turns Esc, Alt+Left and the mouse back button into "back" messages.
-/// Esc inside a text field only leaves the field, so typed settings are not lost.
-#[cfg(not(target_os = "android"))]
-const DESKTOP_BACK_JS: &str = r#"
-window.addEventListener('keydown', function (e) {
-  if (e.repeat || e.isComposing) return;
-  var el = document.activeElement;
-  var typing = el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA');
-  if (e.key === 'Escape' && typing) { el.blur(); return; }
-  if (e.key === 'Escape' || (e.altKey && e.key === 'ArrowLeft')) {
-    e.preventDefault();
-    dioxus.send('back');
-  }
-});
-window.addEventListener('mousedown', function (e) { if (e.button === 3) e.preventDefault(); });
-window.addEventListener('mouseup', function (e) {
-  if (e.button === 3) { e.preventDefault(); dioxus.send('back'); }
-});
-await new Promise(function () {});
-"#;
 
 const FONT_MASTHEAD: Asset = asset!("/assets/fonts/UnifrakturMaguntia-Book.ttf");
 const FONT_HEADLINE: Asset = asset!("/assets/fonts/playfair-display.ttf");
@@ -73,95 +48,6 @@ impl Theme {
             Theme::Paper => "paper",
             Theme::Night => "night",
         }
-    }
-}
-
-/// Minimum horizontal/vertical size of a tap target.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-const TAP_MIN: i32 = 44;
-
-/// Match the Android status and navigation bars to the active theme.
-fn apply_system_bars(theme: Theme) {
-    #[cfg(target_os = "android")]
-    {
-        use jni::objects::{JObject, JValue};
-
-        let (bg, light_icons): (i32, bool) = match theme {
-            Theme::Paper => (0xFFE3D1A9u32 as i32, false),
-            Theme::Night => (0xFF000000u32 as i32, true),
-        };
-        let ctx = ndk_context::android_context();
-        let Ok(vm) = (unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }) else {
-            return;
-        };
-        let Ok(mut env) = vm.attach_current_thread() else {
-            return;
-        };
-        let activity = unsafe { JObject::from_raw(ctx.context() as jni::sys::jobject) };
-        let window = match env
-            .call_method(&activity, "getWindow", "()Landroid/view/Window;", &[])
-            .and_then(|v| v.l())
-        {
-            Ok(w) if !w.is_null() => w,
-            _ => {
-                let _ = env.exception_clear();
-                return;
-            }
-        };
-        let _ = env.call_method(
-            &window,
-            "setStatusBarColor",
-            "(I)V",
-            &[JValue::Int(bg)],
-        );
-        let _ = env.exception_clear();
-        let _ = env.call_method(
-            &window,
-            "setNavigationBarColor",
-            "(I)V",
-            &[JValue::Int(bg)],
-        );
-        let _ = env.exception_clear();
-        // Dark icons on Paper, light icons on Night.
-        // View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR = 0x2000 (API 23)
-        // View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR = 0x10 (API 26)
-        if let Ok(decor) = env
-            .call_method(&window, "getDecorView", "()Landroid/view/View;", &[])
-            .and_then(|v| v.l())
-        {
-            let mask: i32 = 0x2000 | 0x10;
-            if let Ok(vis) = env
-                .call_method(&decor, "getSystemUiVisibility", "()I", &[])
-                .and_then(|v| v.i())
-            {
-                let new_vis = if light_icons { vis & !mask } else { vis | mask };
-                let _ = env.call_method(
-                    &decor,
-                    "setSystemUiVisibility",
-                    "(I)V",
-                    &[JValue::Int(new_vis)],
-                );
-                let _ = env.exception_clear();
-            } else {
-                let _ = env.exception_clear();
-            }
-        } else {
-            let _ = env.exception_clear();
-        }
-        let _ = TAP_MIN;
-    }
-    // Desktop: match the native window title bar to the theme.
-    #[cfg(not(target_os = "android"))]
-    {
-        dioxus::desktop::window().set_theme(Some(window_theme(theme)));
-    }
-}
-
-#[cfg(not(target_os = "android"))]
-fn window_theme(theme: Theme) -> dioxus::desktop::tao::window::Theme {
-    match theme {
-        Theme::Paper => dioxus::desktop::tao::window::Theme::Light,
-        Theme::Night => dioxus::desktop::tao::window::Theme::Dark,
     }
 }
 
@@ -240,7 +126,7 @@ fn launch_desktop() {
         .with_inner_size(LogicalSize::new(1200.0, 760.0))
         .with_min_inner_size(LogicalSize::new(480.0, 560.0))
         // With no saved theme, let the title bar follow Windows until the app decides.
-        .with_theme(saved.then(|| window_theme(theme)));
+        .with_theme(saved.then(|| platform::window_theme(theme == Theme::Paper)));
     let cfg = shell::platform_config(shell::index_html()).with_window(window);
     // macOS needs the menu for Cmd+C/V, so only drop it elsewhere.
     #[cfg(not(target_os = "macos"))]
@@ -249,7 +135,6 @@ fn launch_desktop() {
 }
 
 /// Return to Home from anywhere (desktop: click on the masthead).
-#[cfg(not(target_os = "android"))]
 fn go_home(mut trail: Signal<Vec<Screen>>, home: Signal<HomeData, SyncStorage>) {
     let _ = document::eval("window.__latelyScroll = []; window.scrollTo(0, 0);");
     if trail.read().len() > 1 {
@@ -335,20 +220,7 @@ fn navigate(mut trail: Signal<Vec<Screen>>, target: Screen) {
         t.push(target);
         t.len() - 1
     };
-    #[cfg(target_os = "android")]
-    {
-        let _ = document::eval(&format!(
-            "try {{ history.pushState({{ lately: {depth} }}, ''); }} catch (e) {{}}"
-        ));
-    }
-    // Desktop: remember the scroll position and start the new screen at the top.
-    #[cfg(not(target_os = "android"))]
-    {
-        let _ = depth;
-        let _ = document::eval(
-            "(window.__latelyScroll = window.__latelyScroll || []).push(window.scrollY); window.scrollTo(0, 0);",
-        );
-    }
+    platform::navigate_hook(depth);
 }
 
 fn back_pressed(
@@ -356,20 +228,12 @@ fn back_pressed(
     home: Signal<HomeData, SyncStorage>,
     section: Signal<SectionData, SyncStorage>,
 ) {
-    #[cfg(target_os = "android")]
-    {
-        let _ = (trail, home, section);
-        let _ = document::eval(
-            "if (history.state && typeof history.state.lately === 'number') { history.back(); }",
-        );
+    if platform::request_back() {
+        return;
     }
-    #[cfg(not(target_os = "android"))]
-    {
-        pop_trail(trail, home, section);
-    }
+    pop_trail(trail, home, section);
 }
 
-#[cfg(not(target_os = "android"))]
 fn pop_trail(
     mut trail: Signal<Vec<Screen>>,
     home: Signal<HomeData, SyncStorage>,
@@ -387,7 +251,6 @@ fn pop_trail(
     );
 }
 
-#[cfg(target_os = "android")]
 fn on_history_back(
     depth: usize,
     mut trail: Signal<Vec<Screen>>,
@@ -415,36 +278,26 @@ fn after_shown(
     }
 }
 
-/// Listen for Android back button presses (they arrive as browser popstate events).
+/// Listen for platform back events: Android popstate or desktop back keys.
 fn install_back_listener(
     trail: Signal<Vec<Screen>>,
     home: Signal<HomeData, SyncStorage>,
     section: Signal<SectionData, SyncStorage>,
 ) {
-    #[cfg(target_os = "android")]
-    {
-        spawn(async move {
-            let mut eval = document::eval(
-                "window.addEventListener('popstate', function (e) {\
-                   var s = e.state;\
-                   dioxus.send((s && typeof s.lately === 'number') ? s.lately : 0);\
-                 });\
-                 await new Promise(function () {});",
-            );
-            while let Ok(depth) = eval.recv::<usize>().await {
-                on_history_back(depth, trail, home, section);
+    spawn(async move {
+        let mut eval = document::eval(platform::back_listener_js());
+        while let Ok(value) = eval.recv::<serde_json::Value>().await {
+            match platform::back_event(value) {
+                Some(platform::BackEvent::HistoryDepth(depth)) => {
+                    on_history_back(depth, trail, home, section);
+                }
+                Some(platform::BackEvent::Back) => {
+                    pop_trail(trail, home, section);
+                }
+                None => {}
             }
-        });
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        spawn(async move {
-            let mut eval = document::eval(DESKTOP_BACK_JS);
-            while eval.recv::<String>().await.is_ok() {
-                pop_trail(trail, home, section);
-            }
-        });
-    }
+        }
+    });
 }
 
 // ---------- Reader ----------
@@ -645,41 +498,6 @@ const BRIDGE_JS: &str = r#"
 await new Promise(function () {});
 "#;
 
-#[cfg(target_os = "android")]
-const VISIBLE_JS: &str = r#"
-(function () {
-  var out = [];
-  var vis = window.__latelyVisible;
-  if (vis) {
-    vis.forEach(function (el, k) {
-      var t = (el.textContent || '').trim();
-      if (t) out.push({ key: k, text: t });
-    });
-  }
-  window.__latelyArm = window.scrollY;
-  return out;
-})()
-"#;
-
-/// Desktop: measure the grid at the moment of the tap. Elements can be reused
-/// between screens and move on resize, so the observer's list may be stale.
-#[cfg(not(target_os = "android"))]
-const DESKTOP_VISIBLE_JS: &str = r#"
-(function () {
-  var out = [];
-  document.querySelectorAll('[data-tblock]').forEach(function (el) {
-    var r = el.getBoundingClientRect();
-    var shown = Math.min(r.bottom, window.innerHeight) - Math.max(r.top, 0);
-    var t = (el.textContent || '').trim();
-    if (t && r.height > 0 && shown / r.height >= 0.15) {
-      out.push({ key: el.getAttribute('data-tblock'), text: t });
-    }
-  });
-  window.__latelyArm = window.scrollY;
-  return out;
-})()
-"#;
-
 const DISARM_JS: &str = "window.__latelyArm = null;";
 
 fn reset_translate(mut ui: Signal<TranslateUi, SyncStorage>) {
@@ -719,10 +537,7 @@ fn translate_toggle(mut ui: Signal<TranslateUi, SyncStorage>) {
         u.error = None;
     }
     spawn(async move {
-        #[cfg(target_os = "android")]
-        let script = VISIBLE_JS;
-        #[cfg(not(target_os = "android"))]
-        let script = DESKTOP_VISIBLE_JS;
+        let script = platform::visible_blocks_js();
         let res = document::eval(script).join::<serde_json::Value>().await;
         let blocks = match res {
             Ok(v) => translate::blocks_from_json(&v),
@@ -1348,7 +1163,7 @@ fn App() -> Element {
     });
     use_effect(move || {
         let t = theme();
-        apply_system_bars(t);
+        platform::apply_system_bars(matches!(t, Theme::Paper));
         let bg = match t {
             Theme::Paper => "#E3D1A9",
             Theme::Night => "#000000",
@@ -1363,16 +1178,10 @@ fn App() -> Element {
         reset_translate(translate_ui);
     });
 
-    // Desktop: give the web view keyboard focus so scroll keys work at once.
-    #[cfg(not(target_os = "android"))]
-    use_hook(|| {
-        let _ = dioxus::desktop::window().webview.focus();
-    });
+    // Desktop: focus the web view; Android: no-op.
+    use_hook(|| platform::focus_webview());
 
-    #[cfg(not(target_os = "android"))]
-    let desktop_css = DESKTOP_CSS;
-    #[cfg(target_os = "android")]
-    let desktop_css = "";
+    let desktop_css = platform::desktop_css();
 
     let font_css = format!(
         "@font-face {{ font-family: 'UnifrakturMaguntia'; src: url('{FONT_MASTHEAD}') format('truetype'); font-weight: 400; font-style: normal; font-display: swap; }}\n\
@@ -1436,7 +1245,7 @@ fn App() -> Element {
             div { class: "page",
                 header { class: "masthead-block",
                     div { class: "masthead-row",
-                        if !cfg!(target_os = "android") && !is_home {
+                        if platform::IS_DESKTOP && !is_home {
                             button {
                                 class: "desk-back",
                                 r#type: "button",
@@ -1456,17 +1265,14 @@ fn App() -> Element {
                             }
                         }
                         h1 { class: "masthead",
-                            if cfg!(target_os = "android") {
+                            if platform::IS_ANDROID {
                                 "Lately"
                             } else {
                                 button {
                                     class: "masthead-home",
                                     r#type: "button",
                                     title: "Home",
-                                    onclick: move |_| {
-                                        #[cfg(not(target_os = "android"))]
-                                        go_home(trail, home);
-                                    },
+                                    onclick: move |_| go_home(trail, home),
                                     "Lately"
                                 }
                             }
@@ -1559,14 +1365,13 @@ fn App() -> Element {
                                         }
                                     }
                                     li {
-                                        if cfg!(target_os = "android") {
+                                        if platform::IS_ANDROID {
                                             a { class: "footer-link", span { "Saved" } }
                                         } else {
                                             button {
                                                 class: "footer-link",
                                                 r#type: "button",
                                                 onclick: move |_| {
-                                                    #[cfg(not(target_os = "android"))]
                                                     open_section(SAVED_ID, "Saved".to_string(), trail, section);
                                                 },
                                                 span { "Saved" }

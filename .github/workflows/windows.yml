@@ -1,8 +1,6 @@
 name: Windows desktop build
 
 on:
-  push:
-  pull_request:
   workflow_dispatch:
 
 concurrency:
@@ -61,33 +59,7 @@ jobs:
         run: dx build --platform desktop --release
 
       - name: Package exe and assets
-        run: |
-          $ErrorActionPreference = "Stop"
-          $exe = Get-ChildItem -Path "target/dx" -Recurse -File -Filter "lately.exe" |
-            Where-Object { $_.FullName -match "\\release\\windows\\app\\lately\.exe$" } |
-            Select-Object -First 1
-          if (-not $exe) {
-            $exe = Get-ChildItem -Path "target/dx" -Recurse -File -Filter "*.exe" |
-              Where-Object { $_.FullName -match "\\release\\" -and $_.FullName -notmatch "setup" } |
-              Select-Object -First 1
-          }
-          if (-not $exe) { throw "Release exe not found under target/dx" }
-          Write-Host "Exe: $($exe.FullName)"
-
-          $assets = Join-Path $exe.DirectoryName "assets"
-          if (-not (Test-Path $assets)) { throw "Assets folder not found next to exe: $assets" }
-
-          $stage = "dist/windows"
-          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item $exe.FullName (Join-Path $stage "lately.exe")
-          Copy-Item -Recurse $assets (Join-Path $stage "assets")
-
-          $zip = "dist/lately-windows-desktop.zip"
-          if (Test-Path $zip) { Remove-Item -Force $zip }
-          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip
-          Get-ChildItem $stage | Select-Object Name, Length | Format-Table
-          Get-Item $zip | Select-Object FullName, Length
+        run: pwsh -NoProfile -File tools/windows-package.ps1 -ZipName "lately-windows-desktop.zip"
 
       - name: Upload Windows desktop zip
         uses: actions/upload-artifact@v4

@@ -62,7 +62,7 @@ fn base_data(full: &db::ArticleFull, paragraphs: Vec<String>) -> ReaderArticle {
         .image_path
         .as_ref()
         .and_then(|p| {
-            std::fs::read(crate::refresh::data_dir().join("images").join(p)).ok()
+            std::fs::read(crate::platform::image_cache_dir().join(p)).ok()
         })
         .map(|b| {
             use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -145,67 +145,5 @@ pub fn fetch_and_store(id: i64) -> Result<(Vec<String>, Option<String>), String>
 
 /// Open a web page in the system browser.
 pub fn open_url(url: &str) {
-    #[cfg(target_os = "android")]
-    {
-        android_open_url(url);
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        let _ = open::that(url);
-    }
-}
-
-#[cfg(target_os = "android")]
-fn android_open_url(url: &str) {
-    use jni::objects::{JObject, JValue};
-
-    let run = |env: &mut jni::JNIEnv, context: &JObject| -> Option<()> {
-        let uri_class = env.find_class("android/net/Uri").ok()?;
-        let jurl = env.new_string(url).ok()?;
-        let uri = env
-            .call_static_method(
-                &uri_class,
-                "parse",
-                "(Ljava/lang/String;)Landroid/net/Uri;",
-                &[JValue::Object(&JObject::from(jurl))],
-            )
-            .ok()?
-            .l()
-            .ok()?;
-        let action = env.new_string("android.intent.action.VIEW").ok()?;
-        let intent = env
-            .new_object(
-                "android/content/Intent",
-                "(Ljava/lang/String;Landroid/net/Uri;)V",
-                &[
-                    JValue::Object(&JObject::from(action)),
-                    JValue::Object(&uri),
-                ],
-            )
-            .ok()?;
-        // FLAG_ACTIVITY_NEW_TASK = 0x10000000
-        env.call_method(
-            &intent,
-            "addFlags",
-            "(I)Landroid/content/Intent;",
-            &[JValue::Int(0x1000_0000)],
-        )
-        .ok()?;
-        env.call_method(
-            context,
-            "startActivity",
-            "(Landroid/content/Intent;)V",
-            &[JValue::Object(&intent)],
-        )
-        .ok()?;
-        Some(())
-    };
-
-    let ctx = ndk_context::android_context();
-    if let Ok(vm) = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) } {
-        if let Ok(mut env) = vm.attach_current_thread() {
-            let context = unsafe { JObject::from_raw(ctx.context() as jni::sys::jobject) };
-            let _ = run(&mut env, &context);
-        }
-    }
+    crate::platform::open_url(url);
 }

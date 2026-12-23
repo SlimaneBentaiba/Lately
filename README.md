@@ -87,8 +87,8 @@ Android NDK 27.0.12077973.
 
 ### Build the Android APK with GitHub Actions (no local Android tools)
 
-Push a commit or run the **Android debug APK** workflow in the Actions tab.
-The workflow builds two APKs and uploads them as artifacts:
+Open the **Actions** tab, pick the **Android debug APK** workflow, and run it
+manually on `main`. The workflow builds two APKs and uploads them as artifacts:
 
 - `lately-debug-apk` (debug build)
 - `lately-release-apk` (release build, signed with a temporary test key)

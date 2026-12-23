@@ -391,7 +391,13 @@ pub fn SettingsScreen() -> Element {
 
             section { class: "settings-section",
                 h3 { class: "settings-h", "Notifications" }
-                p { class: "settings-note", "Notifications are not available in this version of Lately." }
+                p { class: "settings-note",
+                    if crate::platform::notifications_available() {
+                        "Notifications are available in this version of Lately."
+                    } else {
+                        "Notifications are not available in this version of Lately."
+                    }
+                }
             }
 
             section { class: "settings-section",

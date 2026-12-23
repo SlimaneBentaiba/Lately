@@ -1,3 +1,4 @@
+# Android-only helper: scales Android launcher icons after patching the dx project.
 import sys
 from pathlib import Path
 

@@ -444,7 +444,6 @@ pub fn section_articles(
 }
 
 /// Saved articles, newest first (desktop Saved page).
-#[cfg(not(target_os = "android"))]
 pub fn saved_articles(conn: &Connection) -> Result<Vec<ArticleRow>, String> {
     let mut stmt = conn
         .prepare(

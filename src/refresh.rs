@@ -5,7 +5,9 @@ use crate::scoring;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use reqwest::blocking::Client;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+
+use crate::platform;
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Card {
@@ -86,65 +88,6 @@ impl HomeData {
             new_since_visit: 0,
             note: Some(text.to_string()),
         }
-    }
-}
-
-/// Folder for the database and the image cache.
-pub fn data_dir() -> PathBuf {
-    #[cfg(target_os = "android")]
-    {
-        if let Some(dir) = android_files_dir() {
-            return dir;
-        }
-    }
-    if let Ok(d) = std::env::var("LATELY_DATA_DIR") {
-        if !d.is_empty() {
-            return PathBuf::from(d);
-        }
-    }
-    if let Ok(d) = std::env::var("APPDATA") {
-        if !d.is_empty() {
-            return PathBuf::from(d).join("Lately");
-        }
-    }
-    if let Ok(d) = std::env::var("XDG_DATA_HOME") {
-        if !d.is_empty() {
-            return PathBuf::from(d).join("lately");
-        }
-    }
-    if let Ok(d) = std::env::var("HOME") {
-        if !d.is_empty() {
-            return PathBuf::from(d).join(".local").join("share").join("lately");
-        }
-    }
-    PathBuf::from("lately-data")
-}
-
-#[cfg(target_os = "android")]
-fn android_files_dir() -> Option<PathBuf> {
-    use jni::objects::{JObject, JString};
-    use jni::JavaVM;
-
-    let ctx = ndk_context::android_context();
-    let vm = unsafe { JavaVM::from_raw(ctx.vm().cast()) }.ok()?;
-    let mut env = vm.attach_current_thread().ok()?;
-    let context = unsafe { JObject::from_raw(ctx.context() as jni::sys::jobject) };
-    let files_dir = env
-        .call_method(&context, "getFilesDir", "()Ljava/io/File;", &[])
-        .ok()?
-        .l()
-        .ok()?;
-    let path = env
-        .call_method(&files_dir, "getAbsolutePath", "()Ljava/lang/String;", &[])
-        .ok()?
-        .l()
-        .ok()?;
-    let jpath = JString::from(path);
-    let s: String = env.get_string(&jpath).ok()?.into();
-    if s.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(s))
     }
 }
 
@@ -256,7 +199,7 @@ pub fn ensure_image(id: i64, page_url: &str) {
     let Ok(Some((_, hint))) = db::with_conn(|c| db::image_job(c, id)) else {
         return;
     };
-    let images_dir = data_dir().join("images");
+    let images_dir = platform::image_cache_dir();
     let _ = std::fs::create_dir_all(&images_dir);
     let Ok(client) = feeds::build_client() else {
         return;
@@ -306,24 +249,14 @@ fn with_section_names(items: &mut [ArticleRow], sections: &[(i64, String)]) {
 
 /// Open the database if it is not open yet.
 pub fn ensure_db() {
-    let dir = data_dir();
+    let dir = platform::data_dir();
     let _ = std::fs::create_dir_all(&dir);
     let _ = db::init(&dir.join("lately.db"));
 }
 
-/// How many Home stories show a photo, and how many get one downloaded.
-#[cfg(not(target_os = "android"))]
-const HOME_IMAGES: usize = 10;
-#[cfg(not(target_os = "android"))]
-const IMAGE_DOWNLOADS: usize = 10;
-#[cfg(target_os = "android")]
-const HOME_IMAGES: usize = 1;
-#[cfg(target_os = "android")]
-const IMAGE_DOWNLOADS: usize = 3;
-
 /// Fetch all feeds, store new articles, rank the top 10 and build the Home data.
 pub fn run() -> HomeData {
-    let dir = data_dir();
+    let dir = platform::data_dir();
     let images_dir = dir.join("images");
     let _ = std::fs::create_dir_all(&images_dir);
     if let Err(e) = db::init(&dir.join("lately.db")) {
@@ -424,7 +357,7 @@ pub fn run() -> HomeData {
     // Download images for the top stories that have none yet, limited to keep
     // refresh fast.
     let mut jobs: Vec<(i64, String, Option<String>)> = Vec::new();
-    for a in ranked.iter().take(IMAGE_DOWNLOADS) {
+    for a in ranked.iter().take(platform::IMAGE_DOWNLOADS) {
         if a.image_path.is_some() {
             continue;
         }
@@ -453,7 +386,7 @@ pub fn run() -> HomeData {
     let cards: Vec<Card> = ranked
         .iter()
         .enumerate()
-        .map(|(i, a)| to_card(a, &images_dir, now, i < HOME_IMAGES))
+        .map(|(i, a)| to_card(a, &images_dir, now, i < platform::HOME_IMAGES))
         .collect();
     let lead = cards.first().cloned();
     let briefs: Vec<Card> = cards.iter().skip(1).cloned().collect();
@@ -497,7 +430,7 @@ pub fn run() -> HomeData {
 
 /// Rebuild the Home data from the database only (no network).
 pub fn from_db() -> Option<HomeData> {
-    let images_dir = data_dir().join("images");
+    let images_dir = platform::image_cache_dir();
     let now = db::now();
     let min_published = now - 7 * 86400;
     let sections = db::with_conn(|c| db::sections(c)).ok()?;
@@ -508,7 +441,7 @@ pub fn from_db() -> Option<HomeData> {
     let cards: Vec<Card> = ranked
         .iter()
         .enumerate()
-        .map(|(i, a)| to_card(a, &images_dir, now, i < HOME_IMAGES))
+        .map(|(i, a)| to_card(a, &images_dir, now, i < platform::HOME_IMAGES))
         .collect();
     let lead = cards.first().cloned();
     let briefs: Vec<Card> = cards.iter().skip(1).cloned().collect();
@@ -537,11 +470,10 @@ pub fn from_db() -> Option<HomeData> {
 
 /// All unread articles of one section, newest first, with images.
 pub fn section_data(section_id: i64) -> SectionData {
-    #[cfg(not(target_os = "android"))]
     if section_id < 0 {
         return saved_data(section_id);
     }
-    let images_dir = data_dir().join("images");
+    let images_dir = platform::image_cache_dir();
     let now = db::now();
     let min_published = now - 7 * 86400;
     let sections = db::with_conn(|c| db::sections(c)).unwrap_or_default();
@@ -568,9 +500,8 @@ pub fn section_data(section_id: i64) -> SectionData {
 }
 
 /// Desktop Saved page: every saved article, newest first.
-#[cfg(not(target_os = "android"))]
 fn saved_data(section_id: i64) -> SectionData {
-    let images_dir = data_dir().join("images");
+    let images_dir = platform::image_cache_dir();
     let now = db::now();
     let sections = db::with_conn(|c| db::sections(c)).unwrap_or_default();
     let mut items = db::with_conn(|c| db::saved_articles(c)).unwrap_or_default();

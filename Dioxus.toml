@@ -4,10 +4,10 @@ android_main_activity = "android/MainActivity.kt"
 
 [bundle]
 identifier = "com.lately.app"
-icon = ["assets/icon.png", "assets/icon.ico"]
+icon = ["assets/icon.png", "assets/windows-icon/icon.ico"]
 
 [bundle.windows]
-icon_path = "assets/icon.ico"
+icon_path = "assets/windows-icon/icon.ico"
 
 [web.app]
 title = "Lately"
