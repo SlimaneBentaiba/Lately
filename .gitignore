@@ -2,3 +2,15 @@
 /dist
 /.dx
 .DS_Store
+
+# Secrets and signing files (never commit these)
+.env
+.env.*
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+*.b64
+local.properties
