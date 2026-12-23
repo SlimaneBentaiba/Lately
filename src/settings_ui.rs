@@ -27,7 +27,7 @@ fn saved_key_mask() -> Option<String> {
     Some(format!("••••{tail}"))
 }
 
-fn apply_preset(form: &mut Signal<SettingsForm>, id: &str) {
+fn apply_preset(form: &mut Signal<SettingsForm, SyncStorage>, id: &str) {
     let mut g = form.write();
     g.preset = id.to_string();
     if let Some((base, model)) = settings::preset_defaults(id) {
@@ -41,7 +41,7 @@ fn apply_preset(form: &mut Signal<SettingsForm>, id: &str) {
     g.test_status = None;
 }
 
-fn test_ai(mut form: Signal<SettingsForm>) {
+fn test_ai(mut form: Signal<SettingsForm, SyncStorage>) {
     let g = form.read().clone();
     if g.test_busy {
         return;
@@ -77,7 +77,7 @@ fn test_ai(mut form: Signal<SettingsForm>) {
     });
 }
 
-fn paste_key(mut form: Signal<SettingsForm>) {
+fn paste_key(mut form: Signal<SettingsForm, SyncStorage>) {
     spawn(async move {
         let mut eval = document::eval(
             "navigator.clipboard.readText().then(function (t) { dioxus.send(t); }).catch(function () { dioxus.send(''); });",
@@ -91,7 +91,10 @@ fn paste_key(mut form: Signal<SettingsForm>) {
     });
 }
 
-fn save_all(mut form: Signal<SettingsForm>, mut saved_key: Signal<Option<String>>) {
+fn save_all(
+    mut form: Signal<SettingsForm, SyncStorage>,
+    mut saved_key: Signal<Option<String>, SyncStorage>,
+) {
     let g = form.read().clone();
     settings::save(&g);
     form.write().save_status = Some("Saved on this device.".to_string());
@@ -103,7 +106,7 @@ fn choose_theme(mut theme: Signal<Theme>, next: Theme) {
     crate::save_theme(next);
 }
 
-fn provider_row(p: &'static ai::Preset, form: Signal<SettingsForm>) -> Element {
+fn provider_row(p: &'static ai::Preset, form: Signal<SettingsForm, SyncStorage>) -> Element {
     let selected = form.read().preset == p.id;
     let id = p.id;
     let label = p.label;
@@ -125,7 +128,7 @@ fn provider_row(p: &'static ai::Preset, form: Signal<SettingsForm>) -> Element {
 #[component]
 pub fn SettingsScreen() -> Element {
     crate::refresh::ensure_db();
-    let mut form = use_signal(|| {
+    let mut form = use_signal_sync(|| {
         let mut f = SettingsForm::load();
         if f.base_url.trim().is_empty() || f.model.trim().is_empty() {
             if let Some((base, model)) = settings::preset_defaults(&f.preset) {
@@ -139,7 +142,7 @@ pub fn SettingsScreen() -> Element {
         }
         f
     });
-    let mut saved_key = use_signal(saved_key_mask);
+    let saved_key = use_signal_sync(saved_key_mask);
     let mut show_key = use_signal(|| false);
     let theme_sig = use_context::<Signal<Theme>>();
     let sections: Vec<String> = crate::db::with_conn(|c| crate::db::sections(c))
