@@ -6,6 +6,8 @@ import android.os.Bundle
 import android.view.View
 import android.view.WindowInsetsController
 
+typealias BuildConfig = com.lately.app.BuildConfig
+
 class MainActivity : WryActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
