@@ -1,0 +1,31 @@
+name: tmp-apply-main-edits
+
+on:
+  push:
+    branches: [fix/ui-fixes]
+    paths:
+      - 'tools/apply_main_edits.py'
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: fix/ui-fixes
+      - name: Apply main.rs edits
+        run: python3 tools/apply_main_edits.py
+      - name: Commit main.rs
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add src/main.rs
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+            exit 1
+          fi
+          git commit -m "ui: wire custom index, theme context and new settings screen [skip ci]"
+          git push

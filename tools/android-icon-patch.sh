@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Replaces the default Dioxus Android launcher icons with the Lately icon.
-# dx 0.7.10 always writes its own default launcher icons and ignores
-# [bundle] icon for Android (see DioxusLabs/dioxus issue #3685).
-# Run this AFTER `dx build --platform android`, from the project root.
+# Patches the Android project that dx generates, then rebuilds the APK.
+# dx 0.7.10 rewrites res/values/styles.xml and the manifest on every build,
+# so this step runs after `dx build` and re-assembles with Gradle.
 # Usage: bash tools/android-icon-patch.sh [debug|release]
 set -euo pipefail
 
@@ -24,26 +23,106 @@ esac
 
 manifest=$(find target/dx -type f -path '*/app/src/main/AndroidManifest.xml' | grep "/${build_type}/android/" | head -n 1 || true)
 if [ -z "$manifest" ]; then
-  echo "Android project not found under target/dx for build type: $build_type" >&2
+  echo "ERROR: Android project not found under target/dx for build type: $build_type" >&2
   exit 1
 fi
 
-app_main=$(dirname "$manifest")        # <android root>/app/src/main
+app_main=$(dirname "$manifest")
 res="$app_main/res"
 src="assets/android-icon"
+if [ ! -d "$res" ]; then
+  echo "ERROR: Android res folder not found: $res" >&2
+  exit 1
+fi
+if [ ! -d "$src" ]; then
+  echo "ERROR: icon source folder not found: $src" >&2
+  exit 1
+fi
+if [ ! -f tools/scale_icons.py ]; then
+  echo "ERROR: tools/scale_icons.py not found" >&2
+  exit 1
+fi
 
-# Legacy icons: replace dx's default ic_launcher.webp files.
+if ! python3 -c 'import PIL' >/dev/null 2>&1; then
+  sudo apt-get update -qq
+  sudo apt-get install -y -qq python3-pil
+fi
+
+# Legacy icons and adaptive foregrounds.
 rm -f "$res"/mipmap-*/ic_launcher.webp
 for d in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
   mkdir -p "$res/mipmap-$d"
   cp "$src/mipmap-$d/ic_launcher.png" "$res/mipmap-$d/ic_launcher.png"
   cp "$src/mipmap-$d/ic_launcher_foreground.png" "$res/mipmap-$d/ic_launcher_foreground.png"
 done
+python3 tools/scale_icons.py "$res"
 
-# Adaptive icon (Android 8+): black background, logo foreground.
-mkdir -p "$res/mipmap-anydpi-v26" "$res/drawable"
+# Adaptive icon with a black background.
+mkdir -p "$res/mipmap-anydpi-v26" "$res/drawable" "$res/values" "$res/values-v31"
 cp "$src/mipmap-anydpi-v26/ic_launcher.xml" "$res/mipmap-anydpi-v26/ic_launcher.xml"
 cp "$src/ic_launcher_background.xml" "$res/drawable/ic_launcher_background.xml"
+
+# Black launch window with the logo, for Android 7 to 11.
+cat > "$res/drawable/lately_launch.xml" <<'EOF'
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@android:color/black" />
+    <item>
+        <bitmap android:gravity="center" android:src="@mipmap/ic_launcher_foreground" />
+    </item>
+</layer-list>
+EOF
+
+# Base theme: black window, black system bars, light icons, no forced dark mode.
+cat > "$res/values/styles.xml" <<'EOF'
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="AppTheme" parent="@style/Theme.AppCompat.Light.NoActionBar">
+        <item name="android:windowBackground">@drawable/lately_launch</item>
+        <item name="android:statusBarColor">#000000</item>
+        <item name="android:navigationBarColor">#000000</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:forceDarkAllowed">false</item>
+        <item name="colorPrimaryDark">#000000</item>
+    </style>
+</resources>
+EOF
+
+# Android 12+ splash screen API: black background and the logo icon.
+cat > "$res/values-v31/styles.xml" <<'EOF'
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="AppTheme" parent="@style/Theme.AppCompat.Light.NoActionBar">
+        <item name="android:windowSplashScreenBackground">#000000</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher_foreground</item>
+        <item name="android:windowBackground">@drawable/lately_launch</item>
+        <item name="android:statusBarColor">#000000</item>
+        <item name="android:navigationBarColor">#000000</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:forceDarkAllowed">false</item>
+        <item name="colorPrimaryDark">#000000</item>
+    </style>
+</resources>
+EOF
+
+# Let the WebView resize when the keyboard opens so focused inputs stay visible.
+python3 - "$manifest" <<'PY'
+import sys
+from pathlib import Path
+path = Path(sys.argv[1])
+text = path.read_text()
+if 'android:windowSoftInputMode="adjustResize"' not in text:
+    needle = 'android:name="dev.dioxus.main.MainActivity"'
+    if needle not in text:
+        sys.exit(f"ERROR: activity entry not found in {path}")
+    text = text.replace(needle, needle + ' android:windowSoftInputMode="adjustResize"', 1)
+    path.write_text(text)
+if 'android:windowSoftInputMode="adjustResize"' not in path.read_text():
+    sys.exit(f"ERROR: failed to set windowSoftInputMode in {path}")
+print("Manifest patched: windowSoftInputMode=adjustResize")
+PY
 
 # Rebuild the APK with the new resources.
 android_root=$(dirname "$(dirname "$(dirname "$app_main")")")
