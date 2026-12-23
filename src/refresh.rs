@@ -311,6 +311,16 @@ pub fn ensure_db() {
     let _ = db::init(&dir.join("lately.db"));
 }
 
+/// How many Home stories show a photo, and how many get one downloaded.
+#[cfg(not(target_os = "android"))]
+const HOME_IMAGES: usize = 10;
+#[cfg(not(target_os = "android"))]
+const IMAGE_DOWNLOADS: usize = 10;
+#[cfg(target_os = "android")]
+const HOME_IMAGES: usize = 1;
+#[cfg(target_os = "android")]
+const IMAGE_DOWNLOADS: usize = 3;
+
 /// Fetch all feeds, store new articles, rank the top 10 and build the Home data.
 pub fn run() -> HomeData {
     let dir = data_dir();
@@ -411,11 +421,10 @@ pub fn run() -> HomeData {
         let _ = db::with_conn(|c| db::meta_set(c, "image_pipeline", "2"));
     }
 
-    // Download images for the top stories that have none yet. Only the first
-    // three ranked stories can show an image (the lead on Home and images in
-    // articles), so limit the work to keep refresh fast.
+    // Download images for the top stories that have none yet, limited to keep
+    // refresh fast.
     let mut jobs: Vec<(i64, String, Option<String>)> = Vec::new();
-    for a in ranked.iter().take(3) {
+    for a in ranked.iter().take(IMAGE_DOWNLOADS) {
         if a.image_path.is_some() {
             continue;
         }
@@ -444,7 +453,7 @@ pub fn run() -> HomeData {
     let cards: Vec<Card> = ranked
         .iter()
         .enumerate()
-        .map(|(i, a)| to_card(a, &images_dir, now, i == 0))
+        .map(|(i, a)| to_card(a, &images_dir, now, i < HOME_IMAGES))
         .collect();
     let lead = cards.first().cloned();
     let briefs: Vec<Card> = cards.iter().skip(1).cloned().collect();
@@ -499,7 +508,7 @@ pub fn from_db() -> Option<HomeData> {
     let cards: Vec<Card> = ranked
         .iter()
         .enumerate()
-        .map(|(i, a)| to_card(a, &images_dir, now, i == 0))
+        .map(|(i, a)| to_card(a, &images_dir, now, i < HOME_IMAGES))
         .collect();
     let lead = cards.first().cloned();
     let briefs: Vec<Card> = cards.iter().skip(1).cloned().collect();
@@ -528,6 +537,10 @@ pub fn from_db() -> Option<HomeData> {
 
 /// All unread articles of one section, newest first, with images.
 pub fn section_data(section_id: i64) -> SectionData {
+    #[cfg(not(target_os = "android"))]
+    if section_id < 0 {
+        return saved_data(section_id);
+    }
     let images_dir = data_dir().join("images");
     let now = db::now();
     let min_published = now - 7 * 86400;
@@ -551,6 +564,25 @@ pub fn section_data(section_id: i64) -> SectionData {
         section_id,
         name,
         cards,
+    }
+}
+
+/// Desktop Saved page: every saved article, newest first.
+#[cfg(not(target_os = "android"))]
+fn saved_data(section_id: i64) -> SectionData {
+    let images_dir = data_dir().join("images");
+    let now = db::now();
+    let sections = db::with_conn(|c| db::sections(c)).unwrap_or_default();
+    let mut items = db::with_conn(|c| db::saved_articles(c)).unwrap_or_default();
+    with_section_names(&mut items, &sections);
+    SectionData {
+        loading: false,
+        section_id,
+        name: "Saved".to_string(),
+        cards: items
+            .iter()
+            .map(|a| to_card(a, &images_dir, now, false))
+            .collect(),
     }
 }
 

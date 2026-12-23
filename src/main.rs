@@ -19,6 +19,35 @@ use std::collections::HashMap;
 
 const MAIN_CSS: Asset = asset!("/assets/main.css");
 
+/// Desktop-only styles. Compiled out of the Android build.
+#[cfg(not(target_os = "android"))]
+const DESKTOP_CSS: &str = include_str!("../assets/desktop.css");
+
+/// Pseudo section id used by the desktop Saved page.
+#[cfg(not(target_os = "android"))]
+const SAVED_ID: i64 = -1;
+
+/// Turns Esc, Alt+Left and the mouse back button into "back" messages.
+/// Esc inside a text field only leaves the field, so typed settings are not lost.
+#[cfg(not(target_os = "android"))]
+const DESKTOP_BACK_JS: &str = r#"
+window.addEventListener('keydown', function (e) {
+  if (e.repeat || e.isComposing) return;
+  var el = document.activeElement;
+  var typing = el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA');
+  if (e.key === 'Escape' && typing) { el.blur(); return; }
+  if (e.key === 'Escape' || (e.altKey && e.key === 'ArrowLeft')) {
+    e.preventDefault();
+    dioxus.send('back');
+  }
+});
+window.addEventListener('mousedown', function (e) { if (e.button === 3) e.preventDefault(); });
+window.addEventListener('mouseup', function (e) {
+  if (e.button === 3) { e.preventDefault(); dioxus.send('back'); }
+});
+await new Promise(function () {});
+"#;
+
 const FONT_MASTHEAD: Asset = asset!("/assets/fonts/UnifrakturMaguntia-Book.ttf");
 const FONT_HEADLINE: Asset = asset!("/assets/fonts/playfair-display.ttf");
 const FONT_TEXT: Asset = asset!("/assets/fonts/STIXTwoText-Regular.ttf");
@@ -121,9 +150,18 @@ fn apply_system_bars(theme: Theme) {
         }
         let _ = TAP_MIN;
     }
+    // Desktop: match the native window title bar to the theme.
     #[cfg(not(target_os = "android"))]
     {
-        let _ = theme;
+        dioxus::desktop::window().set_theme(Some(window_theme(theme)));
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn window_theme(theme: Theme) -> dioxus::desktop::tao::window::Theme {
+    match theme {
+        Theme::Paper => dioxus::desktop::tao::window::Theme::Light,
+        Theme::Night => dioxus::desktop::tao::window::Theme::Dark,
     }
 }
 
@@ -183,8 +221,41 @@ enum BriefJob {
 }
 
 fn main() {
-    let cfg = shell::platform_config(shell::index_html());
+    #[cfg(all(feature = "desktop", not(feature = "mobile")))]
+    launch_desktop();
+    #[cfg(not(all(feature = "desktop", not(feature = "mobile"))))]
+    {
+        let cfg = shell::platform_config(shell::index_html());
+        dioxus::LaunchBuilder::new().with_cfg(cfg).launch(App);
+    }
+}
+
+#[cfg(all(feature = "desktop", not(feature = "mobile")))]
+fn launch_desktop() {
+    use dioxus::desktop::{LogicalSize, WindowBuilder};
+
+    let (theme, saved) = load_theme();
+    let window = WindowBuilder::new()
+        .with_title("Lately")
+        .with_inner_size(LogicalSize::new(1200.0, 760.0))
+        .with_min_inner_size(LogicalSize::new(480.0, 560.0))
+        // With no saved theme, let the title bar follow Windows until the app decides.
+        .with_theme(saved.then(|| window_theme(theme)));
+    let cfg = shell::platform_config(shell::index_html()).with_window(window);
+    // macOS needs the menu for Cmd+C/V, so only drop it elsewhere.
+    #[cfg(not(target_os = "macos"))]
+    let cfg = cfg.with_menu(None);
     dioxus::LaunchBuilder::new().with_cfg(cfg).launch(App);
+}
+
+/// Return to Home from anywhere (desktop: click on the masthead).
+#[cfg(not(target_os = "android"))]
+fn go_home(mut trail: Signal<Vec<Screen>>, home: Signal<HomeData, SyncStorage>) {
+    let _ = document::eval("window.__latelyScroll = []; window.scrollTo(0, 0);");
+    if trail.read().len() > 1 {
+        trail.write().truncate(1);
+        reload_home(home);
+    }
 }
 
 // ---------- Feed refresh and navigation ----------
@@ -270,9 +341,13 @@ fn navigate(mut trail: Signal<Vec<Screen>>, target: Screen) {
             "try {{ history.pushState({{ lately: {depth} }}, ''); }} catch (e) {{}}"
         ));
     }
+    // Desktop: remember the scroll position and start the new screen at the top.
     #[cfg(not(target_os = "android"))]
     {
         let _ = depth;
+        let _ = document::eval(
+            "(window.__latelyScroll = window.__latelyScroll || []).push(window.scrollY); window.scrollTo(0, 0);",
+        );
     }
 }
 
@@ -306,6 +381,10 @@ fn pop_trail(
     trail.write().pop();
     let cur = trail.read().last().cloned().unwrap_or(Screen::Home);
     after_shown(cur, home, section);
+    // The short delay lets the previous screen render first.
+    let _ = document::eval(
+        "var y = (window.__latelyScroll || []).pop() || 0; setTimeout(function () { window.scrollTo(0, y); }, 150);",
+    );
 }
 
 #[cfg(target_os = "android")]
@@ -359,7 +438,12 @@ fn install_back_listener(
     }
     #[cfg(not(target_os = "android"))]
     {
-        let _ = (trail, home, section);
+        spawn(async move {
+            let mut eval = document::eval(DESKTOP_BACK_JS);
+            while eval.recv::<String>().await.is_ok() {
+                pop_trail(trail, home, section);
+            }
+        });
     }
 }
 
@@ -561,6 +645,7 @@ const BRIDGE_JS: &str = r#"
 await new Promise(function () {});
 "#;
 
+#[cfg(target_os = "android")]
 const VISIBLE_JS: &str = r#"
 (function () {
   var out = [];
@@ -571,6 +656,25 @@ const VISIBLE_JS: &str = r#"
       if (t) out.push({ key: k, text: t });
     });
   }
+  window.__latelyArm = window.scrollY;
+  return out;
+})()
+"#;
+
+/// Desktop: measure the grid at the moment of the tap. Elements can be reused
+/// between screens and move on resize, so the observer's list may be stale.
+#[cfg(not(target_os = "android"))]
+const DESKTOP_VISIBLE_JS: &str = r#"
+(function () {
+  var out = [];
+  document.querySelectorAll('[data-tblock]').forEach(function (el) {
+    var r = el.getBoundingClientRect();
+    var shown = Math.min(r.bottom, window.innerHeight) - Math.max(r.top, 0);
+    var t = (el.textContent || '').trim();
+    if (t && r.height > 0 && shown / r.height >= 0.15) {
+      out.push({ key: el.getAttribute('data-tblock'), text: t });
+    }
+  });
   window.__latelyArm = window.scrollY;
   return out;
 })()
@@ -615,7 +719,11 @@ fn translate_toggle(mut ui: Signal<TranslateUi, SyncStorage>) {
         u.error = None;
     }
     spawn(async move {
-        let res = document::eval(VISIBLE_JS).join::<serde_json::Value>().await;
+        #[cfg(target_os = "android")]
+        let script = VISIBLE_JS;
+        #[cfg(not(target_os = "android"))]
+        let script = DESKTOP_VISIBLE_JS;
+        let res = document::eval(script).join::<serde_json::Value>().await;
         let blocks = match res {
             Ok(v) => translate::blocks_from_json(&v),
             Err(_) => Vec::new(),
@@ -730,6 +838,8 @@ fn brief_story(
     tr: TranslateUi,
 ) -> Element {
     let id = card.id;
+    // Home cards carry images on desktop only.
+    let image = card.image.clone();
     let hk = format!("a{}:h", card.id);
     let dk = format!("a{}:d", card.id);
     let (title, hdir) = block_text(&hk, &card.title, &tr);
@@ -738,6 +848,14 @@ fn brief_story(
         article {
             class: "brief tappable",
             onclick: move |_| open_article(id, trail, reader_sig),
+            if let Some(src) = image {
+                figure { class: "hero-figure story-photo",
+                    div { class: "hero-frame",
+                        img { src: "{src}", alt: "{card.title}", decoding: "async" }
+                    }
+                    figcaption { class: "photo-credit", "Photo: {card.source}" }
+                }
+            }
             div { class: "kicker", "{card.section}" }
             h3 {
                 class: "brief-headline",
@@ -795,26 +913,32 @@ fn section_page(
     let (open, busy, text, err) = summary_view(&summaries(), &key);
     let key_btn = key.clone();
     let section_id = sec.section_id;
+    // Only the desktop Saved page has a negative id.
+    let is_saved = section_id < 0;
     rsx! {
         main { class: "section-page",
             div { class: "section-head",
-                div { class: "kicker", "Section" }
+                div { class: "kicker", if is_saved { "Lately" } else { "Section" } }
                 h2 { class: "section-title", "{sec.name}" }
             }
-            div { class: "brief-bar",
-                button {
-                    class: "action-btn",
-                    r#type: "button",
-                    disabled: busy,
-                    onclick: move |_| toggle_brief(key_btn.clone(), summaries, BriefJob::Section(section_id)),
-                    if open { "Hide brief" } else { "Brief" }
+            if !is_saved {
+                div { class: "brief-bar",
+                    button {
+                        class: "action-btn",
+                        r#type: "button",
+                        disabled: busy,
+                        onclick: move |_| toggle_brief(key_btn.clone(), summaries, BriefJob::Section(section_id)),
+                        if open { "Hide brief" } else { "Brief" }
+                    }
                 }
             }
             {brief_box(open, busy, text, err, "")}
             if sec.loading && sec.cards.is_empty() {
                 div { class: "loading", "Loading stories…" }
             } else if sec.cards.is_empty() {
-                div { class: "empty", "No new stories in this section." }
+                div { class: "empty",
+                    if is_saved { "Nothing saved yet." } else { "No new stories in this section." }
+                }
             } else {
                 div { class: "briefs section-list",
                     for card in sec.cards.clone() {
@@ -1239,6 +1363,17 @@ fn App() -> Element {
         reset_translate(translate_ui);
     });
 
+    // Desktop: give the web view keyboard focus so scroll keys work at once.
+    #[cfg(not(target_os = "android"))]
+    use_hook(|| {
+        let _ = dioxus::desktop::window().webview.focus();
+    });
+
+    #[cfg(not(target_os = "android"))]
+    let desktop_css = DESKTOP_CSS;
+    #[cfg(target_os = "android")]
+    let desktop_css = "";
+
     let font_css = format!(
         "@font-face {{ font-family: 'UnifrakturMaguntia'; src: url('{FONT_MASTHEAD}') format('truetype'); font-weight: 400; font-style: normal; font-display: swap; }}\n\
          @font-face {{ font-family: 'Playfair Display'; src: url('{FONT_HEADLINE}') format('truetype'); font-weight: 400 900; font-style: normal; font-display: swap; }}\n\
@@ -1247,6 +1382,7 @@ fn App() -> Element {
     );
 
     let screen = trail.read().last().cloned().unwrap_or(Screen::Home);
+    let is_home = screen == Screen::Home;
     let show_translate = screen != Screen::Settings;
     let home_data = home();
     let sec_data = section();
@@ -1292,12 +1428,49 @@ fn App() -> Element {
             content: "width=device-width, initial-scale=1.0, viewport-fit=cover",
         }
         style { dangerous_inner_html: "{font_css}" }
+        if !desktop_css.is_empty() {
+            style { dangerous_inner_html: "{desktop_css}" }
+        }
 
         div { class: "app", "data-theme": "{theme_attr}",
             div { class: "page",
                 header { class: "masthead-block",
                     div { class: "masthead-row",
-                        h1 { class: "masthead", "Lately" }
+                        if !cfg!(target_os = "android") && !is_home {
+                            button {
+                                class: "desk-back",
+                                r#type: "button",
+                                aria_label: "Go back",
+                                title: "Back (Esc)",
+                                onclick: move |_| back_pressed(trail, home, section),
+                                svg {
+                                    width: "24",
+                                    height: "24",
+                                    view_box: "0 0 24 24",
+                                    "aria-hidden": "true",
+                                    fill: "none",
+                                    stroke: "currentColor",
+                                    stroke_width: "1.5",
+                                    path { d: "M20 12H5M11 6l-6 6 6 6" }
+                                }
+                            }
+                        }
+                        h1 { class: "masthead",
+                            if cfg!(target_os = "android") {
+                                "Lately"
+                            } else {
+                                button {
+                                    class: "masthead-home",
+                                    r#type: "button",
+                                    title: "Home",
+                                    onclick: move |_| {
+                                        #[cfg(not(target_os = "android"))]
+                                        go_home(trail, home);
+                                    },
+                                    "Lately"
+                                }
+                            }
+                        }
                         button {
                             class: "theme-toggle",
                             r#type: "button",
@@ -1386,7 +1559,19 @@ fn App() -> Element {
                                         }
                                     }
                                     li {
-                                        a { class: "footer-link", span { "Saved" } }
+                                        if cfg!(target_os = "android") {
+                                            a { class: "footer-link", span { "Saved" } }
+                                        } else {
+                                            button {
+                                                class: "footer-link",
+                                                r#type: "button",
+                                                onclick: move |_| {
+                                                    #[cfg(not(target_os = "android"))]
+                                                    open_section(SAVED_ID, "Saved".to_string(), trail, section);
+                                                },
+                                                span { "Saved" }
+                                            }
+                                        }
                                     }
                                     li {
                                         button {

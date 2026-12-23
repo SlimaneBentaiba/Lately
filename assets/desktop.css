@@ -1,0 +1,220 @@
+/* Lately desktop styles. Loaded only by the non-Android build.
+   Colors, fonts and themes come from main.css. */
+
+/* 480px is the minimum window width, so this covers every desktop window. */
+@media (min-width: 1px) {
+    /* No visible scrollbar; wheel, touchpad and keys still scroll. */
+    html,
+    body {
+        scrollbar-width: none;
+        overflow-x: hidden;
+    }
+
+    ::-webkit-scrollbar {
+        display: none;
+    }
+
+    .app {
+        --tap-min: 44px;
+        overflow-wrap: break-word;
+    }
+
+    .masthead-row {
+        display: grid;
+        grid-template-columns: var(--sp-48) minmax(0, 1fr) var(--sp-48);
+        align-items: center;
+    }
+
+    .masthead {
+        grid-column: 2;
+        grid-row: 1;
+        text-align: center;
+    }
+
+    .theme-toggle {
+        grid-column: 3;
+        grid-row: 1;
+        justify-self: end;
+    }
+
+    .desk-back {
+        grid-column: 1;
+        grid-row: 1;
+        width: var(--sp-48);
+        min-height: var(--tap-min);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+    }
+
+    /* photo above its headline, with room to breathe */
+    .story-photo {
+        margin: 0 0 var(--sp-16);
+    }
+
+    .date-row {
+        justify-content: center;
+    }
+
+    .date {
+        text-align: center;
+    }
+}
+
+@media (min-width: 900px) {
+    .app {
+        --col-pad: 24px;
+        padding-left: clamp(32px, 4vw, 48px);
+        padding-right: clamp(32px, 4vw, 48px);
+    }
+
+    .page {
+        max-width: 1200px;
+    }
+
+    /* ----- Newspaper grid: Home, section and Saved ----- */
+
+    .front-main,
+    .section-list {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        column-gap: calc(var(--col-pad) * 2);
+        /* clip hides the vertical rule left of the first column */
+        overflow: clip;
+    }
+
+    .front-main > * {
+        grid-column: 1 / -1;
+    }
+
+    .front-main > .briefs {
+        display: contents;
+    }
+
+    .front-main > .lead,
+    .front-main > .briefs > .brief {
+        grid-column: auto;
+    }
+
+    .front-main > .lead,
+    .section-list > .brief:first-child {
+        grid-column: span 2;
+    }
+
+    .lead,
+    .front-main .brief,
+    .section-list > .brief {
+        position: relative;
+        min-width: 0;
+        padding: var(--sp-32) 0;
+        border: none;
+    }
+
+    /* thin vertical rule (::before) and horizontal rule (::after) */
+    .lead::before,
+    .front-main .brief::before,
+    .section-list > .brief::before,
+    .lead::after,
+    .front-main .brief::after,
+    .section-list > .brief::after {
+        content: "";
+        position: absolute;
+        top: 0;
+        left: calc(var(--col-pad) * -1 - 1px);
+        pointer-events: none;
+    }
+
+    .lead::before,
+    .front-main .brief::before,
+    .section-list > .brief::before {
+        bottom: 0;
+        border-left: var(--rule-hair) solid var(--rule);
+    }
+
+    .lead::after,
+    .front-main .brief::after,
+    .section-list > .brief::after {
+        right: calc(var(--col-pad) * -1);
+        border-top: var(--rule-hair) solid var(--rule);
+    }
+
+    .lead-headline,
+    .section-list > .brief:first-child .brief-headline {
+        font-size: 40px;
+        line-height: 46px;
+        text-wrap: balance;
+    }
+
+    .brief-box {
+        max-width: 720px;
+    }
+
+    /* Index box under the stories */
+    .inside {
+        border-top: var(--rule-major) solid var(--rule);
+        padding-top: var(--sp-24);
+    }
+
+    .inside-list,
+    .footer-links {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        column-gap: calc(var(--col-pad) * 2);
+    }
+
+    .inside-list li + li {
+        border-top: none;
+    }
+
+    .inside-list li {
+        border-bottom: var(--rule-hair) solid var(--rule);
+    }
+
+    /* ----- Reader: one centered column ----- */
+
+    .reader {
+        max-width: 720px;
+        margin-left: auto;
+        margin-right: auto;
+    }
+
+    /* ----- Settings: AI provider | Interests ----- */
+
+    .settings {
+        columns: 2;
+        column-gap: calc(var(--col-pad) * 2);
+        column-rule: var(--rule-hair) solid var(--rule);
+        max-width: 1040px;
+        margin-left: auto;
+        margin-right: auto;
+    }
+
+    .settings > .section-head {
+        column-span: all;
+    }
+
+    .settings > .settings-h {
+        margin-top: 0;
+    }
+
+    .settings > .settings-h ~ .settings-h {
+        break-before: column;
+    }
+
+    .settings > * {
+        break-inside: avoid;
+    }
+}
+
+@media (min-width: 1180px) {
+    .front-main,
+    .section-list {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+
+    /* The lead takes two columns and two rows; two stories stack beside it. */
+    .front-main > .lead,
+    .section-list > .brief:first-child {
+        grid-row: span 2;
+    }
+}

@@ -443,6 +443,34 @@ pub fn section_articles(
     Ok(out)
 }
 
+/// Saved articles, newest first (desktop Saved page).
+#[cfg(not(target_os = "android"))]
+pub fn saved_articles(conn: &Connection) -> Result<Vec<ArticleRow>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, title, excerpt, source_name, section_id, published_at
+             FROM articles WHERE saved = 1 ORDER BY published_at DESC",
+        )
+        .map_err(es)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(ArticleRow {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                excerpt: r.get(2)?,
+                source_name: r.get(3)?,
+                section_id: r.get(4)?,
+                section_name: String::new(),
+                published_at: r.get(5)?,
+                image_path: None,
+                score: 0.0,
+                source_count: 1,
+            })
+        })
+        .map_err(es)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(es)
+}
+
 pub struct ArticleFull {
     pub id: i64,
     pub url: String,
