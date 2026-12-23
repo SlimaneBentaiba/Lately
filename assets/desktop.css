@@ -4,14 +4,20 @@
 /* 480px is the minimum window width, so this covers every desktop window. */
 @media (min-width: 1px) {
     /* No visible scrollbar; wheel, touchpad and keys still scroll. */
+    /* Do not use overflow-x: hidden here. It makes body a scroll box, and
+       overscroll-behavior: none in main.css then blocks wheel scrolling.
+       clip still removes sideways scrolling without making a scroll box. */
     html,
     body {
         scrollbar-width: none;
-        overflow-x: hidden;
+        -ms-overflow-style: none;
+        overflow-x: clip;
     }
 
     ::-webkit-scrollbar {
         display: none;
+        width: 0;
+        height: 0;
     }
 
     .app {
