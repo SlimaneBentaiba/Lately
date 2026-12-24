@@ -1,5 +1,7 @@
 use crate::db;
 use crate::feeds;
+use crate::refresh;
+use crate::refresh::Card;
 
 /// Extracted text shorter than this is treated as "no full text" (paywall, video page, etc.).
 pub const MIN_CONTENT_CHARS: usize = 300;
@@ -24,6 +26,7 @@ pub struct ReaderData {
     pub loading: bool,
     pub article: Option<ReaderArticle>,
     pub note: Option<String>,
+    pub related: Vec<Card>,
 }
 
 impl ReaderData {
@@ -32,6 +35,7 @@ impl ReaderData {
             loading: false,
             article: None,
             note: None,
+            related: Vec::new(),
         }
     }
 }
@@ -46,12 +50,33 @@ fn date_label(published: i64) -> String {
     }
 }
 
+/// Add the missing space when the extractor merges two sentences, as in
+/// `found.Researchers`. Only a lowercase letter before the period and an
+/// uppercase letter after it are changed, so `U.S.` and `3.5` stay intact.
+fn fix_merged_sentences(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len() + 8);
+    for (i, &ch) in chars.iter().enumerate() {
+        out.push(ch);
+        if ch == '.' {
+            let prev = i.checked_sub(1).and_then(|j| chars.get(j)).copied();
+            let next = chars.get(i + 1).copied();
+            if let (Some(p), Some(n)) = (prev, next) {
+                if p.is_ascii_lowercase() && n.is_ascii_uppercase() {
+                    out.push(' ');
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn split_paragraphs(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for block in text.split('\n') {
         let p = block.split_whitespace().collect::<Vec<_>>().join(" ");
         if !p.is_empty() {
-            out.push(p);
+            out.push(fix_merged_sentences(&p));
         }
     }
     out
@@ -92,6 +117,7 @@ pub fn preview(id: i64) -> ReaderData {
                 loading: false,
                 article: None,
                 note: Some("Article not found.".to_string()),
+                related: Vec::new(),
             }
         }
     };
@@ -101,10 +127,12 @@ pub fn preview(id: i64) -> ReaderData {
         .map(split_paragraphs)
         .unwrap_or_default();
     let has_content = !paragraphs.is_empty();
+    let related = refresh::related_cards(full.id, full.section_id, 5);
     ReaderData {
         loading: !has_content,
         article: Some(base_data(&full, paragraphs)),
         note: None,
+        related,
     }
 }
 
@@ -146,4 +174,16 @@ pub fn fetch_and_store(id: i64) -> Result<(Vec<String>, Option<String>), String>
 /// Open a web page in the system browser.
 pub fn open_url(url: &str) {
     crate::platform::open_url(url);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merged_sentences_get_a_space_after_the_period() {
+        let paras = split_paragraphs("found.Researchers say so.\nU.S. policy and 3.5 percent.");
+        assert_eq!(paras[0], "found. Researchers say so.");
+        assert_eq!(paras[1], "U.S. policy and 3.5 percent.");
+    }
 }

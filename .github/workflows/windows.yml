@@ -55,6 +55,9 @@ jobs:
           Add-Content -Path $env:GITHUB_PATH -Value $binDir
           & "$binDir\dx.exe" --version
 
+      - name: Run Rust unit tests
+        run: cargo test --locked
+
       - name: Build release desktop app
         run: dx build --platform desktop --release
 

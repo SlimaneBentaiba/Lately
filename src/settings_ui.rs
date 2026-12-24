@@ -12,33 +12,20 @@ fn key_url(preset: &str) -> Option<&'static str> {
     }
 }
 
-fn saved_key_mask() -> Option<String> {
+fn saved_mask_for(id: &str) -> Option<String> {
     crate::refresh::ensure_db();
-    let key = crate::db::with_conn(|c| crate::db::setting_get(c, "ai_api_key"))
+    crate::db::with_conn(|c| Ok(settings::saved_key_mask_for(c, id)))
         .ok()
         .flatten()
-        .unwrap_or_default();
-    let key = key.trim();
-    if key.is_empty() {
-        return None;
-    }
-    let count = key.chars().count();
-    let tail: String = key.chars().skip(count.saturating_sub(4)).collect();
-    Some(format!("••••{tail}"))
 }
 
-fn apply_preset(form: &mut Signal<SettingsForm, SyncStorage>, id: &str) {
-    let mut g = form.write();
-    g.preset = id.to_string();
-    if let Some((base, model)) = settings::preset_defaults(id) {
-        if !base.is_empty() {
-            g.base_url = base.to_string();
-        }
-        if !model.is_empty() {
-            g.model = model.to_string();
-        }
-    }
-    g.test_status = None;
+fn legacy_key_value() -> Option<String> {
+    crate::refresh::ensure_db();
+    crate::db::with_conn(|c| crate::db::setting_get(c, "ai_api_key"))
+        .ok()
+        .flatten()
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
 }
 
 fn test_ai(mut form: Signal<SettingsForm, SyncStorage>) {
@@ -91,14 +78,22 @@ fn paste_key(mut form: Signal<SettingsForm, SyncStorage>) {
     });
 }
 
-fn save_all(
-    mut form: Signal<SettingsForm, SyncStorage>,
-    mut saved_key: Signal<Option<String>, SyncStorage>,
-) {
+fn save_all(mut form: Signal<SettingsForm, SyncStorage>) {
     let g = form.read().clone();
     settings::save(&g);
-    form.write().save_status = Some("Saved on this device.".to_string());
-    saved_key.set(saved_key_mask());
+    let mut f = form.write();
+    f.test_status = None;
+    f.save_status = Some(format!("Saved on this device for {}.", provider_label(&g.preset)));
+    f.legacy_unassigned = false;
+    f.legacy_assign = false;
+}
+
+fn provider_label(id: &str) -> String {
+    ai::PRESETS
+        .iter()
+        .find(|p| p.id == id)
+        .map(|p| p.label.to_string())
+        .unwrap_or_else(|| "provider".to_string())
 }
 
 fn choose_theme(mut theme: Signal<Theme>, next: Theme) {
@@ -106,7 +101,7 @@ fn choose_theme(mut theme: Signal<Theme>, next: Theme) {
     crate::save_theme(next);
 }
 
-fn provider_row(p: &'static ai::Preset, form: Signal<SettingsForm, SyncStorage>) -> Element {
+fn provider_row(p: &'static ai::Preset, mut form: Signal<SettingsForm, SyncStorage>) -> Element {
     let selected = form.read().preset == p.id;
     let id = p.id;
     let label = p.label;
@@ -115,9 +110,10 @@ fn provider_row(p: &'static ai::Preset, form: Signal<SettingsForm, SyncStorage>)
             class: if selected { "provider-row provider-on" } else { "provider-row" },
             r#type: "button",
             "aria-pressed": "{selected}",
+            "aria-label": "Select {label} as AI provider",
             onclick: move |_| {
-                let mut f = form;
-                apply_preset(&mut f, id);
+                let mut g = form.write();
+                settings::switch_provider(&mut *g, id);
             },
             span { class: "provider-mark", if selected { "✓" } else { "" } }
             span { "{label}" }
@@ -128,21 +124,7 @@ fn provider_row(p: &'static ai::Preset, form: Signal<SettingsForm, SyncStorage>)
 #[component]
 pub fn SettingsScreen() -> Element {
     crate::refresh::ensure_db();
-    let mut form = use_signal_sync(|| {
-        let mut f = SettingsForm::load();
-        if f.base_url.trim().is_empty() || f.model.trim().is_empty() {
-            if let Some((base, model)) = settings::preset_defaults(&f.preset) {
-                if f.base_url.trim().is_empty() && !base.is_empty() {
-                    f.base_url = base.to_string();
-                }
-                if f.model.trim().is_empty() && !model.is_empty() {
-                    f.model = model.to_string();
-                }
-            }
-        }
-        f
-    });
-    let saved_key = use_signal_sync(saved_key_mask);
+    let mut form = use_signal_sync(SettingsForm::load);
     let mut show_key = use_signal(|| false);
     let theme_sig = use_context::<Signal<Theme>>();
     let sections: Vec<String> = crate::db::with_conn(|c| crate::db::sections(c))
@@ -157,18 +139,15 @@ pub fn SettingsScreen() -> Element {
     };
     let f = form();
     let current_theme = theme_sig();
-    let saved_mask = saved_key();
+    let saved_mask = saved_mask_for(&f.preset);
     let status = f.test_status.clone().or_else(|| f.save_status.clone());
     let is_custom = f.preset == "custom";
     let testing = f.test_busy;
-    let provider_label = ai::PRESETS
-        .iter()
-        .find(|p| p.id == f.preset)
-        .map(|p| p.label)
-        .unwrap_or("provider");
+    let provider_label = provider_label(&f.preset);
     let link_url = key_url(&f.preset);
     let paper_on = current_theme == Theme::Paper;
     let night_on = current_theme == Theme::Night;
+    let legacy_available = f.legacy_unassigned;
 
     rsx! {
         main { class: "settings",
@@ -180,7 +159,7 @@ pub fn SettingsScreen() -> Element {
             section { class: "settings-section",
                 h3 { class: "settings-h", "AI" }
                 p { class: "settings-note",
-                    "One key works for any OpenAI-compatible provider. The key stays on this device and is never logged."
+                    "Each provider keeps its own API key, model and base URL, saved only on this device (not encrypted). Keys are never logged."
                 }
 
                 h4 { class: "settings-step",
@@ -205,12 +184,14 @@ pub fn SettingsScreen() -> Element {
                             class: "field-input",
                             autocomplete: "off",
                             spellcheck: "false",
+                            aria_label: "API key for {provider_label}",
                             value: "{f.api_key}",
                             oninput: move |e| form.write().api_key = e.value()
                         }
                         button {
                             class: "btn btn-small",
                             r#type: "button",
+                            "aria-label": if show_key() { "Hide API key" } else { "Show API key" },
                             onclick: move |_| {
                                 let v = show_key();
                                 show_key.set(!v);
@@ -220,20 +201,49 @@ pub fn SettingsScreen() -> Element {
                         button {
                             class: "btn btn-small",
                             r#type: "button",
+                            "aria-label": "Paste API key from clipboard",
                             onclick: move |_| paste_key(form),
                             "Paste"
                         }
                     }
                 }
                 if let Some(mask) = saved_mask.clone() {
-                    p { class: "settings-note saved-key", "A key is saved on this device: {mask}" }
+                    p { class: "settings-note saved-key",
+                        "A key is saved for {provider_label} on this device: {mask}"
+                    }
+                }
+                if saved_mask.is_none() {
+                    p { class: "settings-note saved-key",
+                        "No key is saved for {provider_label} yet."
+                    }
+                }
+                if legacy_available {
+                    p { class: "settings-note saved-key",
+                        "An API key from an older version is saved but not assigned to a provider. It is kept safe. Tap below to load it for {provider_label}, then Save."
+                    }
+                    div { class: "settings-actions",
+                        button {
+                            class: "btn btn-small",
+                            r#type: "button",
+                            onclick: move |_| {
+                                if let Some(key) = legacy_key_value() {
+                                    let mut g = form.write();
+                                    g.api_key = key;
+                                    g.legacy_assign = true;
+                                    g.legacy_unassigned = false;
+                                    g.save_status = Some("Old key loaded. Tap Save to use it for this provider.".to_string());
+                                }
+                            },
+                            "Use old saved key"
+                        }
+                    }
                 }
                 if let Some(url) = link_url {
                     button {
                         class: "link-btn",
                         r#type: "button",
                         onclick: move |_| crate::reader::open_url(url),
-                        "Get a key for {provider_label} in the browser"
+                        "Get a key for {provider_label}"
                     }
                 }
 
@@ -248,6 +258,7 @@ pub fn SettingsScreen() -> Element {
                         class: "field-input",
                         autocomplete: "off",
                         spellcheck: "false",
+                        aria_label: "Model for {provider_label}",
                         value: "{f.model}",
                         oninput: move |e| form.write().model = e.value()
                     }
@@ -260,6 +271,7 @@ pub fn SettingsScreen() -> Element {
                             class: "field-input",
                             autocomplete: "off",
                             spellcheck: "false",
+                            aria_label: "Custom OpenAI-compatible base URL",
                             placeholder: "https://example.com/v1",
                             value: "{f.base_url}",
                             oninput: move |e| form.write().base_url = e.value()
@@ -273,6 +285,7 @@ pub fn SettingsScreen() -> Element {
                         class: "field-input",
                         autocomplete: "off",
                         spellcheck: "false",
+                        aria_label: "Translation model",
                         placeholder: "Same as the model above",
                         value: "{f.translate_model}",
                         oninput: move |e| form.write().translate_model = e.value()
@@ -290,7 +303,7 @@ pub fn SettingsScreen() -> Element {
                     button {
                         class: "btn btn-primary",
                         r#type: "button",
-                        onclick: move |_| save_all(form, saved_key),
+                        onclick: move |_| save_all(form),
                         "Save"
                     }
                     if let Some(s) = status.clone() {
@@ -380,7 +393,7 @@ pub fn SettingsScreen() -> Element {
                         oninput: move |e| form.write().threshold = e.value()
                     }
                 }
-                p { class: "settings-note", "Press Save in the AI section to keep these changes." }
+                p { class: "settings-note", "Press Save in the AI provider section to keep these changes." }
             }
 
             section { class: "settings-section",

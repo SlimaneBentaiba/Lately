@@ -23,11 +23,11 @@ Make the app look like a printed 1950s newspaper front page.
 - Layout: thin 1px rules between stories and double rules between sections, no cards, no shadows, no rounded corners. Headlines in bold serif with an italic deck (the excerpt) under them. Section labels in small caps with wide letter spacing. Reader screen: large headline, byline and date line, drop cap on the first paragraph, justified text with hyphenation.
 - Home: one lead story (large headline, large image), then the other stories in a compact list with small images beside the text, like a front page.
 - Sidebar: styled as the "INSIDE" index box of a newspaper: section names with dotted leaders and the number of new articles on the right (Algeria ........ 12).
-- Images: always black and white. Take the image URL from the feed (media:content, enclosure or og:image). In Rust, download it, resize it to at most 800px wide, convert it to grayscale with the `image` crate, raise the contrast slightly, and cache it on disk. Also apply CSS `filter: grayscale(1)` as a safety net. Show a caption line in small italic with the source name. If an article has no image, show none and keep the layout tidy.
+- Images: always full color, never black and white. Take the image URL from the feed (media:content, enclosure or og:image). In Rust, download it, resize it to at most 800px wide without upscaling, keep the original colors, and cache it on disk. Do not convert images to grayscale or apply CSS grayscale filters, so Home, Section, Reader and Related images all show in color. Show a caption line in small italic with the source name. If an article has no image, show none and keep the layout tidy.
 - Entire interface in English. Respect Android safe areas and the back button; touch targets at least 48px.
 
 ## Screens
-- Home: the 10 most important new stories, mixed across all sections. Each: headline, excerpt, source, time, section, and a B&W image when available.
+- Home: the 10 most important new stories, mixed across all sections. Each: headline, excerpt, source, time, section, and a color image when available.
 - Sidebar: Home, each section with its count of unread articles, Saved, Settings.
 - Section screen: all new articles of that section, newest first.
 - Reader: the full article inside the app (title, source, date, clean text), with Save and "Open original".

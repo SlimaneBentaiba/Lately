@@ -4,8 +4,10 @@ use crate::images;
 use crate::scoring;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use reqwest::blocking::Client;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use crate::platform;
 
@@ -18,6 +20,8 @@ pub struct Card {
     pub section: String,
     pub time_label: String,
     pub image: Option<String>,
+    /// Short topic labels that explain why this story is shown, e.g. "Russia".
+    pub why: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -91,6 +95,58 @@ impl HomeData {
     }
 }
 
+fn is_tracking_param(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    k.starts_with("utm_")
+        || matches!(
+            k.as_str(),
+            "fbclid"
+                | "gclid"
+                | "dclid"
+                | "msclkid"
+                | "yclid"
+                | "mc_cid"
+                | "mc_eid"
+                | "igshid"
+                | "ref"
+                | "ref_src"
+                | "cmp"
+                | "guccounter"
+                | "guce_referrer"
+                | "guce_referrer_sig"
+                | "at_medium"
+                | "at_campaign"
+                | "_hsenc"
+                | "_hsmi"
+                | "si"
+        )
+}
+
+/// Stable canonical URL: no fragment, no tracking query parameters, no
+/// trailing slash. Used together with the title key to deduplicate stories.
+pub fn canonical_url(raw: &str) -> String {
+    let raw = raw.trim();
+    let Ok(mut u) = reqwest::Url::parse(raw) else {
+        return raw.trim_end_matches('/').to_string();
+    };
+    u.set_fragment(None);
+    let pairs: Vec<String> = u
+        .query_pairs()
+        .filter(|(k, _)| !is_tracking_param(k))
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    if pairs.is_empty() {
+        u.set_query(None);
+    } else {
+        u.set_query(Some(&pairs.join("&")));
+    }
+    let path = u.path().trim_end_matches('/').to_string();
+    if !path.is_empty() && path != "/" {
+        u.set_path(&path);
+    }
+    u.to_string()
+}
+
 pub fn dedupe_key(title: &str, url: &str) -> String {
     const STOP: &[&str] = &[
         "the", "a", "an", "of", "in", "on", "to", "for", "and", "or", "at", "by", "with", "from",
@@ -114,7 +170,7 @@ pub fn dedupe_key(title: &str, url: &str) -> String {
     }
     let joined = words.join(" ");
     if joined.is_empty() {
-        format!("url:{}", url.trim_end_matches('/'))
+        format!("url:{}", canonical_url(url))
     } else {
         joined.chars().take(160).collect()
     }
@@ -133,20 +189,39 @@ pub fn time_label(published: i64, now: i64) -> String {
     }
 }
 
-fn sort_rank(items: &mut Vec<ArticleRow>) {
+fn sort_rank(items: &mut Vec<ArticleRow>, now: i64) {
     items.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
+        let ra = scoring::combined_rank_score(
+            a.score,
+            a.source_count,
+            a.published_at,
+            now,
+            &a.source_name,
+        );
+        let rb = scoring::combined_rank_score(
+            b.score,
+            b.source_count,
+            b.published_at,
+            now,
+            &b.source_name,
+        );
+        rb.partial_cmp(&ra)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| b.source_count.cmp(&a.source_count))
             .then_with(|| b.published_at.cmp(&a.published_at))
     });
 }
 
-/// Top `limit` articles by relevance, source count and recency.
-/// Every section gets at least one story when it has one.
-pub fn rank_home(mut items: Vec<ArticleRow>, section_ids: &[i64], limit: usize) -> Vec<ArticleRow> {
-    sort_rank(&mut items);
+/// Top `limit` articles by relevance, recency decay, source count, source
+/// reliability and corroboration. Every section gets at least one story when
+/// it has one.
+pub fn rank_home(
+    mut items: Vec<ArticleRow>,
+    section_ids: &[i64],
+    limit: usize,
+    now: i64,
+) -> Vec<ArticleRow> {
+    sort_rank(&mut items, now);
     if items.len() <= limit {
         return items;
     }
@@ -166,13 +241,28 @@ pub fn rank_home(mut items: Vec<ArticleRow>, section_ids: &[i64], limit: usize) 
             selected[pos] = candidate;
         }
     }
-    sort_rank(&mut selected);
+    sort_rank(&mut selected, now);
     selected
+}
+
+fn why_label(a: &ArticleRow, interests: &[scoring::Interest]) -> Option<String> {
+    let labels = scoring::topic_labels(&a.title, &a.excerpt, &a.section_name, interests);
+    if labels.is_empty() {
+        None
+    } else {
+        Some(labels.join(" · "))
+    }
 }
 
 /// Build a card. Only the lead card reads the cached image from disk.
 /// List cards never carry image data.
-fn to_card(a: &ArticleRow, images_dir: &Path, now: i64, with_image: bool) -> Card {
+fn to_card(
+    a: &ArticleRow,
+    images_dir: &Path,
+    now: i64,
+    with_image: bool,
+    why: Option<String>,
+) -> Card {
     let image = if with_image {
         a.image_path
             .as_ref()
@@ -189,6 +279,7 @@ fn to_card(a: &ArticleRow, images_dir: &Path, now: i64, with_image: bool) -> Car
         section: a.section_name.clone(),
         time_label: time_label(a.published_at, now),
         image,
+        why,
     }
 }
 
@@ -251,7 +342,83 @@ fn with_section_names(items: &mut [ArticleRow], sections: &[(i64, String)]) {
 pub fn ensure_db() {
     let dir = platform::data_dir();
     let _ = std::fs::create_dir_all(&dir);
-    let _ = db::init(&dir.join("lately.db"));
+    if let Err(e) = db::init(&dir.join("lately.db")) {
+        platform::diag(&format!("startup: stage=db_open error_category=open_failed detail={e}"));
+    }
+}
+
+/// Fetch all feeds with a bounded worker pool. Never one thread per feed.
+pub fn fetch_all(
+    client: &Client,
+    sources: Vec<SourceRow>,
+) -> Vec<(SourceRow, Result<Vec<feeds::FetchedEntry>, String>)> {
+    if sources.is_empty() {
+        return Vec::new();
+    }
+    let workers = sources.len().min(4);
+    let queue = Arc::new(Mutex::new(VecDeque::from(sources)));
+    let results: Arc<Mutex<Vec<(SourceRow, Result<Vec<feeds::FetchedEntry>, String>)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            let queue = Arc::clone(&queue);
+            let results = Arc::clone(&results);
+            let client = client.clone();
+            s.spawn(move || loop {
+                let next = match queue.lock() {
+                    Ok(mut q) => q.pop_front(),
+                    Err(_) => None,
+                };
+                let Some(src) = next else { break };
+                let res = feeds::fetch_feed(&client, &src);
+                if let Ok(mut out) = results.lock() {
+                    out.push((src, res));
+                }
+            });
+        }
+    });
+    Arc::try_unwrap(results)
+        .map(|m| m.into_inner().unwrap_or_default())
+        .unwrap_or_default()
+}
+
+fn build_note(
+    any_ok: bool,
+    any_failed: bool,
+    failed_sources: usize,
+    total_sources: usize,
+    has_cached_story: bool,
+    last_success: Option<i64>,
+) -> Option<String> {
+    if !any_ok {
+        let updated = last_updated_label(last_success);
+        if has_cached_story {
+            Some(format!("Offline - showing saved stories. {updated}").trim().to_string())
+        } else {
+            Some("Cannot reach the news. Check your connection.".to_string())
+        }
+    } else if any_failed {
+        Some(format!(
+            "Some feeds did not load ({} of {}). Showing cached stories.",
+            failed_sources, total_sources
+        ))
+    } else {
+        None
+    }
+}
+
+fn last_updated_label(ts: Option<i64>) -> String {
+    let Some(t) = ts else {
+        return String::new();
+    };
+    match chrono::DateTime::from_timestamp(t, 0) {
+        Some(dt) => format!(
+            "Last updated {}.",
+            dt.with_timezone(&chrono::Local)
+                .format("%b %-d, %H:%M")
+        ),
+        None => String::new(),
+    }
 }
 
 /// Fetch all feeds, store new articles, rank the top 10 and build the Home data.
@@ -260,11 +427,16 @@ pub fn run() -> HomeData {
     let images_dir = dir.join("images");
     let _ = std::fs::create_dir_all(&images_dir);
     if let Err(e) = db::init(&dir.join("lately.db")) {
+        platform::diag("startup: stage=db_open error_category=open_failed");
         return HomeData::message(&format!("Storage error: {e}"));
     }
 
     let now = db::now();
     let prev = db::with_conn(|c| db::meta_get(c, "last_opened"))
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse::<i64>().ok());
+    let last_success = db::with_conn(|c| db::meta_get(c, "last_fetch_success"))
         .ok()
         .flatten()
         .and_then(|v| v.parse::<i64>().ok());
@@ -274,41 +446,43 @@ pub fn run() -> HomeData {
     let sources = db::with_conn(|c| db::sources(c)).unwrap_or_default();
     let client = match feeds::build_client() {
         Ok(c) => c,
-        Err(e) => return HomeData::message(&format!("Network error: {e}")),
+        Err(e) => {
+            platform::diag("refresh: stage=client error_category=network_init");
+            let mut data = from_db_with_note(&format!(
+                "Offline - showing saved stories. {}",
+                last_updated_label(last_success)
+            ))
+            .unwrap_or_else(|| HomeData::message(&format!("Network error: {e}")));
+            data.loading = false;
+            return data;
+        }
     };
 
-    // Fetch every feed at the same time.
-    let mut results: Vec<(SourceRow, Result<Vec<feeds::FetchedEntry>, String>)> = Vec::new();
-    if !sources.is_empty() {
-        std::thread::scope(|s| {
-            let handles: Vec<_> = sources
-                .into_iter()
-                .map(|src| {
-                    let client = client.clone();
-                    s.spawn(move || {
-                        let res = feeds::fetch_feed(&client, &src);
-                        (src, res)
-                    })
-                })
-                .collect();
-            for h in handles {
-                if let Ok(r) = h.join() {
-                    results.push(r);
-                }
-            }
-        });
-    }
+    // Fetch feeds with bounded concurrency.
+    let fetch_start = Instant::now();
+    let results = fetch_all(&client, sources);
+    platform::diag(&format!(
+        "timing: feed_fetch_ms={}",
+        fetch_start.elapsed().as_millis()
+    ));
 
     let mut any_ok = false;
     let mut any_failed = false;
+    let mut ok_sources = 0usize;
+    let mut failed_sources = 0usize;
+    let write_start = Instant::now();
+    let _ = db::with_conn(|c| db::meta_set(c, "last_fetch_attempt", &now.to_string()));
     for (src, res) in &results {
         match res {
             Ok(entries) => {
                 any_ok = true;
+                ok_sources += 1;
                 let _ = db::with_conn(|c| {
+                    db::source_status_set(c, src.id, true, "", now)?;
                     for e in entries {
                         let a = NewArticle {
                             url: e.url.clone(),
+                            canonical_url: canonical_url(&e.url),
                             dedupe_key: dedupe_key(&e.title, &e.url),
                             title: e.title.clone(),
                             excerpt: e.excerpt.clone(),
@@ -323,27 +497,52 @@ pub fn run() -> HomeData {
                     Ok(())
                 });
             }
-            Err(_) => any_failed = true,
+            Err(e) => {
+                any_failed = true;
+                failed_sources += 1;
+                let category = if e.contains("parse") {
+                    "parse_failed"
+                } else {
+                    "download_failed"
+                };
+                let _ = db::with_conn(|c| db::source_status_set(c, src.id, false, category, now));
+            }
         }
     }
+    if any_ok {
+        let _ = db::with_conn(|c| db::meta_set(c, "last_fetch_success", &now.to_string()));
+    }
+    platform::diag(&format!(
+        "timing: db_write_ms={} sources_ok={} sources_failed={}",
+        write_start.elapsed().as_millis(),
+        ok_sources,
+        failed_sources
+    ));
 
-    // Score unread articles (one AI request when configured, else keyword matching).
-    scoring::score_pending();
+    // Fast deterministic keyword scoring only. AI refinement runs in the
+    // background so it never delays the news list or the Brief button.
+    let score_start = Instant::now();
+    scoring::score_pending_fast();
+    platform::diag(&format!(
+        "timing: rank_keyword_ms={}",
+        score_start.elapsed().as_millis()
+    ));
+    scoring::spawn_ai_refine();
 
     let min_published = now - 7 * 86400;
     let section_ids: Vec<i64> = sections.iter().map(|(id, _)| *id).collect();
 
     let mut items = db::with_conn(|c| db::unread_articles(c, min_published)).unwrap_or_default();
     with_section_names(&mut items, &sections);
-    let ranked = rank_home(items, &section_ids, 10);
+    let ranked = rank_home(items, &section_ids, 10, now);
 
     // One-time reset when the image pipeline changes (old cache was grayscale
-    // and upscaled to 800px).
+    // and upscaled to 800px; now images stay full color at 800px max).
     if db::with_conn(|c| db::meta_get(c, "image_pipeline"))
         .ok()
         .flatten()
         .as_deref()
-        != Some("2")
+        != Some("3")
     {
         let _ = db::with_conn(|c| db::reset_images(c));
         if let Ok(rd) = std::fs::read_dir(&images_dir) {
@@ -351,7 +550,7 @@ pub fn run() -> HomeData {
                 let _ = std::fs::remove_file(e.path());
             }
         }
-        let _ = db::with_conn(|c| db::meta_set(c, "image_pipeline", "2"));
+        let _ = db::with_conn(|c| db::meta_set(c, "image_pipeline", "3"));
     }
 
     // Download images for the top stories that have none yet, limited to keep
@@ -382,11 +581,20 @@ pub fn run() -> HomeData {
 
     let mut items = db::with_conn(|c| db::unread_articles(c, min_published)).unwrap_or_default();
     with_section_names(&mut items, &sections);
-    let ranked = rank_home(items, &section_ids, 10);
+    let ranked = rank_home(items, &section_ids, 10, now);
+    let interests = scoring::load_interests();
     let cards: Vec<Card> = ranked
         .iter()
         .enumerate()
-        .map(|(i, a)| to_card(a, &images_dir, now, i < platform::HOME_IMAGES))
+        .map(|(i, a)| {
+            to_card(
+                a,
+                &images_dir,
+                now,
+                i < platform::HOME_IMAGES,
+                why_label(a, &interests),
+            )
+        })
         .collect();
     let lead = cards.first().cloned();
     let briefs: Vec<Card> = cards.iter().skip(1).cloned().collect();
@@ -406,17 +614,14 @@ pub fn run() -> HomeData {
         Err(_) => default_counts(),
     };
 
-    let note = if !any_ok {
-        if lead.is_some() {
-            Some("Offline - showing saved stories".to_string())
-        } else {
-            Some("Cannot reach the news. Check your connection.".to_string())
-        }
-    } else if any_failed {
-        Some("Some feeds did not load.".to_string())
-    } else {
-        None
-    };
+    let note = build_note(
+        any_ok,
+        any_failed,
+        failed_sources,
+        failed_sources + ok_sources,
+        lead.is_some(),
+        last_success,
+    );
 
     HomeData {
         loading: false,
@@ -430,6 +635,10 @@ pub fn run() -> HomeData {
 
 /// Rebuild the Home data from the database only (no network).
 pub fn from_db() -> Option<HomeData> {
+    from_db_with_note("")
+}
+
+fn from_db_with_note(note: &str) -> Option<HomeData> {
     let images_dir = platform::image_cache_dir();
     let now = db::now();
     let min_published = now - 7 * 86400;
@@ -437,11 +646,20 @@ pub fn from_db() -> Option<HomeData> {
     let mut items = db::with_conn(|c| db::unread_articles(c, min_published)).ok()?;
     with_section_names(&mut items, &sections);
     let section_ids: Vec<i64> = sections.iter().map(|(id, _)| *id).collect();
-    let ranked = rank_home(items, &section_ids, 10);
+    let ranked = rank_home(items, &section_ids, 10, now);
+    let interests = scoring::load_interests();
     let cards: Vec<Card> = ranked
         .iter()
         .enumerate()
-        .map(|(i, a)| to_card(a, &images_dir, now, i < platform::HOME_IMAGES))
+        .map(|(i, a)| {
+            to_card(
+                a,
+                &images_dir,
+                now,
+                i < platform::HOME_IMAGES,
+                why_label(a, &interests),
+            )
+        })
         .collect();
     let lead = cards.first().cloned();
     let briefs: Vec<Card> = cards.iter().skip(1).cloned().collect();
@@ -464,7 +682,11 @@ pub fn from_db() -> Option<HomeData> {
         briefs,
         counts,
         new_since_visit,
-        note: None,
+        note: if note.is_empty() {
+            None
+        } else {
+            Some(note.to_string())
+        },
     })
 }
 
@@ -487,9 +709,10 @@ pub fn section_data(section_id: i64) -> SectionData {
     for it in items.iter_mut() {
         it.section_name = name.clone();
     }
+    let interests = scoring::load_interests();
     let cards: Vec<Card> = items
         .iter()
-        .map(|a| to_card(a, &images_dir, now, false))
+        .map(|a| to_card(a, &images_dir, now, false, why_label(a, &interests)))
         .collect();
     SectionData {
         loading: false,
@@ -499,6 +722,23 @@ pub fn section_data(section_id: i64) -> SectionData {
     }
 }
 
+/// Related stories for the Reader side column: same section first, then other
+/// sections, with cached thumbnail images where available.
+pub fn related_cards(article_id: i64, section_id: i64, limit: usize) -> Vec<Card> {
+    ensure_db();
+    let now = db::now();
+    let min_published = now - 30 * 86400;
+    let images_dir = platform::image_cache_dir();
+    let items = db::with_conn(|c| {
+        db::related_articles(c, article_id, section_id, min_published, limit as i64)
+    })
+    .unwrap_or_default();
+    items
+        .iter()
+        .map(|a| to_card(a, &images_dir, now, true, None))
+        .collect()
+}
+
 /// Desktop Saved page: every saved article, newest first.
 fn saved_data(section_id: i64) -> SectionData {
     let images_dir = platform::image_cache_dir();
@@ -506,13 +746,14 @@ fn saved_data(section_id: i64) -> SectionData {
     let sections = db::with_conn(|c| db::sections(c)).unwrap_or_default();
     let mut items = db::with_conn(|c| db::saved_articles(c)).unwrap_or_default();
     with_section_names(&mut items, &sections);
+    let interests = scoring::load_interests();
     SectionData {
         loading: false,
         section_id,
         name: "Saved".to_string(),
         cards: items
             .iter()
-            .map(|a| to_card(a, &images_dir, now, false))
+            .map(|a| to_card(a, &images_dir, now, false, why_label(a, &interests)))
             .collect(),
     }
 }
@@ -538,29 +779,74 @@ mod tests {
 
     #[test]
     fn ranking_uses_score_sources_recency() {
+        let now = 100_000;
         let items = vec![
-            row(1, 1, 5.0, 1, 100),
-            row(2, 1, 9.0, 1, 50),
-            row(3, 1, 9.0, 3, 40),
-            row(4, 1, 9.0, 3, 90),
+            row(1, 1, 5.0, 1, 90_000),
+            row(2, 1, 9.0, 1, 99_000),
+            row(3, 1, 9.0, 3, 98_000),
+            row(4, 1, 9.0, 3, 99_500),
         ];
-        let ranked = rank_home(items, &[1], 10);
+        let ranked = rank_home(items, &[1], 10, now);
         let ids: Vec<i64> = ranked.iter().map(|a| a.id).collect();
         assert_eq!(ids, vec![4, 3, 2, 1]);
     }
 
     #[test]
     fn ranking_keeps_every_section() {
+        let now = 100_000;
         let mut items = Vec::new();
         for i in 0..10 {
-            items.push(row(i, 1, 10.0, 1, 1000 - i));
+            items.push(row(i, 1, 10.0, 1, 99_900 - i));
         }
-        items.push(row(99, 2, 0.0, 1, 1));
-        items.push(row(98, 3, 0.0, 1, 1));
-        let ranked = rank_home(items, &[1, 2, 3], 10);
+        items.push(row(99, 2, 0.0, 1, 99_000));
+        items.push(row(98, 3, 0.0, 1, 99_000));
+        let ranked = rank_home(items, &[1, 2, 3], 10, now);
         assert_eq!(ranked.len(), 10);
         assert!(ranked.iter().any(|a| a.section_id == 2));
         assert!(ranked.iter().any(|a| a.section_id == 3));
         assert_eq!(ranked.iter().filter(|a| a.section_id == 1).count(), 8);
+    }
+
+    #[test]
+    fn partial_source_failure_keeps_cached_stories_and_shows_note() {
+        let note = build_note(true, true, 1, 4, true, Some(1000));
+        assert!(note.unwrap().contains("Some feeds did not load"));
+        let offline = build_note(false, true, 4, 4, true, Some(1000));
+        assert!(offline.unwrap().contains("Offline"));
+        assert!(build_note(true, false, 0, 4, true, Some(1000)).is_none());
+    }
+
+    #[test]
+    fn canonical_url_ignores_tracking_parameters() {
+        let a = canonical_url("https://site.test/story?utm_source=rss&utm_medium=feed&id=7#top");
+        let b = canonical_url("https://site.test/story/?id=7&fbclid=abc");
+        assert_eq!(a, b);
+        assert!(!a.contains("utm_source"));
+        assert!(!a.contains("#top"));
+    }
+
+    #[test]
+    fn duplicate_entries_merge_into_one_article() {
+        let conn = db::memory_conn();
+        let base = NewArticle {
+            url: "https://site.test/story?utm_source=rss".to_string(),
+            canonical_url: canonical_url("https://site.test/story?utm_source=rss"),
+            dedupe_key: dedupe_key("Leaders meet for peace talks", "https://site.test/story"),
+            title: "Leaders meet for peace talks".to_string(),
+            excerpt: "First copy".to_string(),
+            source_id: 1,
+            source_name: "BBC World".to_string(),
+            section_id: 2,
+            published_at: 1000,
+            image_url: None,
+        };
+        let id1 = db::insert_article(&conn, &base).unwrap();
+        let dup = NewArticle {
+            url: "https://site.test/story?utm_source=other&fbclid=1".to_string(),
+            canonical_url: canonical_url("https://site.test/story?utm_source=other&fbclid=1"),
+            ..base
+        };
+        let id2 = db::insert_article(&conn, &dup).unwrap();
+        assert_eq!(id1, id2);
     }
 }

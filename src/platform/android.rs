@@ -6,6 +6,12 @@ use super::{env_data_dir, BackEvent};
 use dioxus::prelude::*;
 use std::path::PathBuf;
 
+#[cfg(target_os = "android")]
+#[link(name = "log")]
+extern "C" {
+    fn __android_log_write(prio: i32, tag: *const std::os::raw::c_char, text: *const std::os::raw::c_char) -> i32;
+}
+
 /// How many Home stories show a photo on Android.
 pub const HOME_IMAGES: usize = 1;
 /// How many article images Android downloads per refresh.
@@ -16,26 +22,57 @@ pub fn data_dir() -> PathBuf {
     android_files_dir().unwrap_or_else(env_data_dir)
 }
 
+/// Secret-safe logcat writer for startup diagnostics.
+pub(crate) fn logcat(msg: &str) {
+    use std::ffi::CString;
+    use std::os::raw::c_char;
+    if let Ok(c) = CString::new(msg.replace('\n', " ")) {
+        let tag = b"Lately\0";
+        unsafe {
+            __android_log_write(4, tag.as_ptr() as *const c_char, c.as_ptr());
+        }
+    }
+}
+
 fn android_files_dir() -> Option<PathBuf> {
     use jni::objects::{JObject, JString};
     use jni::JavaVM;
 
-    let ctx = ndk_context::android_context();
+    let ctx = match std::panic::catch_unwind(|| ndk_context::android_context()) {
+        Ok(c) => c,
+        Err(_) => return None,
+    };
     let vm = unsafe { JavaVM::from_raw(ctx.vm().cast()) }.ok()?;
     let mut env = vm.attach_current_thread().ok()?;
     let context = unsafe { JObject::from_raw(ctx.context() as jni::sys::jobject) };
-    let files_dir = env
+    let files_dir = match env
         .call_method(&context, "getFilesDir", "()Ljava/io/File;", &[])
-        .ok()?
-        .l()
-        .ok()?;
-    let path = env
+        .and_then(|v| v.l())
+    {
+        Ok(v) if !v.is_null() => v,
+        _ => {
+            let _ = env.exception_clear();
+            return None;
+        }
+    };
+    let path = match env
         .call_method(&files_dir, "getAbsolutePath", "()Ljava/lang/String;", &[])
-        .ok()?
-        .l()
-        .ok()?;
+        .and_then(|v| v.l())
+    {
+        Ok(v) if !v.is_null() => v,
+        _ => {
+            let _ = env.exception_clear();
+            return None;
+        }
+    };
     let jpath = JString::from(path);
-    let s: String = env.get_string(&jpath).ok()?.into();
+    let s: String = match env.get_string(&jpath) {
+        Ok(s) => s.into(),
+        Err(_) => {
+            let _ = env.exception_clear();
+            return None;
+        }
+    };
     if s.is_empty() {
         None
     } else {
@@ -94,6 +131,7 @@ pub fn open_url(url: &str) {
         if let Ok(mut env) = vm.attach_current_thread() {
             let context = unsafe { JObject::from_raw(ctx.context() as jni::sys::jobject) };
             let _ = run(&mut env, &context);
+            let _ = env.exception_clear();
         }
     }
 }
@@ -203,22 +241,24 @@ pub fn back_event(value: serde_json::Value) -> Option<BackEvent> {
         .map(|depth| BackEvent::HistoryDepth(depth as usize))
 }
 
+/// Measure visible article blocks fresh at tap time. It returns only the keys;
+/// the text itself comes from Rust state, not from the WebView DOM.
 const VISIBLE_JS: &str = r#"
 (function () {
   var out = [];
-  var vis = window.__latelyVisible;
-  if (vis) {
-    vis.forEach(function (el, k) {
-      var t = (el.textContent || '').trim();
-      if (t) out.push({ key: k, text: t });
-    });
-  }
+  document.querySelectorAll('[data-tblock]').forEach(function (el) {
+    var r = el.getBoundingClientRect();
+    var shown = Math.min(r.bottom, window.innerHeight) - Math.max(r.top, 0);
+    if (r.height > 0 && shown / r.height >= 0.15) {
+      out.push(el.getAttribute('data-tblock'));
+    }
+  });
   window.__latelyArm = window.scrollY;
   return out;
 })()
 "#;
 
-/// Android reads the visible text blocks tracked by the page observer.
+/// Android measures visible text block keys directly at the moment of the tap.
 pub fn visible_blocks_js() -> &'static str {
     VISIBLE_JS
 }
