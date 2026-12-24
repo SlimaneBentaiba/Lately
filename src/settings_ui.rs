@@ -17,7 +17,6 @@ fn saved_mask_for(id: &str) -> Option<String> {
     crate::db::with_conn(|c| Ok(settings::saved_key_mask_for(c, id)))
         .ok()
         .flatten()
-        .flatten()
 }
 
 fn legacy_key_value() -> Option<String> {
@@ -102,7 +101,7 @@ fn choose_theme(mut theme: Signal<Theme>, next: Theme) {
     crate::save_theme(next);
 }
 
-fn provider_row(p: &'static ai::Preset, form: Signal<SettingsForm, SyncStorage>) -> Element {
+fn provider_row(p: &'static ai::Preset, mut form: Signal<SettingsForm, SyncStorage>) -> Element {
     let selected = form.read().preset == p.id;
     let id = p.id;
     let label = p.label;
