@@ -61,12 +61,10 @@ pub fn fetch_feed(client: &Client, src: &SourceRow) -> Result<Vec<FetchedEntry>,
         };
         let excerpt = excerpt_from(&e);
         let image_url = pick_image(&e);
-        let published_at = e
-            .published
-            .or(e.updated)
-            .map(|d| d.timestamp())
-            .unwrap_or(now)
-            .min(now + 3600);
+        let published_at = resolve_timestamp(
+            e.published.or(e.updated).map(|d| d.timestamp()),
+            now,
+        );
         out.push(FetchedEntry {
             title,
             url,
@@ -76,6 +74,12 @@ pub fn fetch_feed(client: &Client, src: &SourceRow) -> Result<Vec<FetchedEntry>,
         });
     }
     Ok(out)
+}
+
+/// Normalize an entry timestamp to UTC seconds. Missing or malformed
+/// timestamps fall back to now; far-future timestamps are clamped.
+pub fn resolve_timestamp(published: Option<i64>, now: i64) -> i64 {
+    published.unwrap_or(now).min(now + 3600)
 }
 
 fn pick_link(e: &Entry) -> Option<String> {
@@ -467,5 +471,12 @@ mod tests {
     fn dedupes_title() {
         let k = crate::refresh::dedupe_key("The President Says: New Plan Is Ready", "https://x.test/a");
         assert_eq!(k, "president plan ready");
+    }
+
+    #[test]
+    fn missing_timestamp_falls_back_to_now_and_future_is_clamped() {
+        assert_eq!(resolve_timestamp(None, 10_000), 10_000);
+        assert_eq!(resolve_timestamp(Some(9_000), 10_000), 9_000);
+        assert_eq!(resolve_timestamp(Some(20_000), 10_000), 13_600);
     }
 }

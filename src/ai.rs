@@ -1,4 +1,5 @@
 use crate::db;
+use crate::settings;
 use reqwest::blocking::Client;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -79,24 +80,12 @@ fn get_setting(key: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Build the active provider config from its own stored credentials.
+/// Never uses a key that belongs to another provider.
 fn build_config(model_override: Option<&str>) -> Result<AiConfig, AiError> {
-    let base_url = get_setting("ai_base_url").trim().to_string();
-    let mut model = get_setting("ai_model").trim().to_string();
-    let api_key = get_setting("ai_api_key").trim().to_string();
-    if let Some(alt) = model_override {
-        let alt = alt.trim();
-        if !alt.is_empty() {
-            model = alt.to_string();
-        }
-    }
-    if base_url.is_empty() || model.is_empty() || api_key.is_empty() {
-        return Err(AiError::NotConfigured);
-    }
-    Ok(AiConfig {
-        base_url,
-        model,
-        api_key,
-    })
+    let resolved = db::with_conn(|c| Ok(settings::resolve_ai_config(c, model_override)))
+        .map_err(|_| AiError::NotConfigured)?;
+    resolved
 }
 
 /// Config for the fast model (scoring, briefs, summaries).
@@ -120,6 +109,8 @@ fn http_client() -> Result<Client, AiError> {
 }
 
 /// Send one chat completion request. Retries twice on HTTP 429 with backoff.
+/// Every preset uses an OpenAI-compatible chat completions endpoint: Groq,
+/// Cerebras, and Gemini via its `/v1beta/openai` compatibility endpoint.
 pub fn chat(cfg: &AiConfig, system: &str, user: &str, max_tokens: u32) -> Result<String, AiError> {
     let client = http_client()?;
     let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
@@ -193,4 +184,32 @@ pub fn extract_json_array(text: &str) -> Option<Vec<Value>> {
         return None;
     }
     serde_json::from_str::<Vec<Value>>(&text[start..=end]).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_messages_never_contain_secrets() {
+        for e in [
+            AiError::NotConfigured,
+            AiError::RateLimited,
+            AiError::Auth,
+            AiError::NotFound,
+            AiError::Server(500),
+            AiError::Network,
+            AiError::BadResponse,
+        ] {
+            let msg = e.user_message();
+            assert!(!msg.contains("Bearer"));
+            assert!(!msg.contains("api_key"));
+        }
+    }
+
+    #[test]
+    fn parses_json_array_inside_reply() {
+        let v = extract_json_array("```json\n[{\"id\": 1, \"score\": 8}]\n```").unwrap();
+        assert_eq!(v.len(), 1);
+    }
 }

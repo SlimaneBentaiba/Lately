@@ -2,10 +2,21 @@
 <html>
     <head>
         <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
+        <meta name="theme-color" content="#000000">
         <title>Lately</title>
         <style id="lately-css">__LATELY_CSS__</style>
         __LATELY_FONTS__
+        <script>
+            // Keep a focused settings field above the Android soft keyboard.
+            document.addEventListener('focusin', function (e) {
+                var t = e.target;
+                if (!t || (t.tagName !== 'INPUT' && t.tagName !== 'TEXTAREA')) return;
+                setTimeout(function () {
+                    try { t.scrollIntoView({ block: 'center' }); } catch (_) {}
+                }, 250);
+            });
+        </script>
     </head>
     <body>
         <div id="main"></div>

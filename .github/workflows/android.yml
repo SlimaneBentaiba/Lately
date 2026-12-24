@@ -53,6 +53,11 @@ jobs:
         with:
           targets: aarch64-linux-android
 
+      - name: Install Linux WebView dependencies for tests
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+
       - name: Cache Cargo build
         uses: Swatinem/rust-cache@v2
         with:
@@ -80,6 +85,9 @@ jobs:
           tar xzf "$f" -C "$HOME/.cargo/bin" dx
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           "$HOME/.cargo/bin/dx" --version
+
+      - name: Run Rust unit tests
+        run: cargo test --locked
 
       - name: Build debug APK
         run: dx build --platform android --target aarch64-linux-android
@@ -142,6 +150,11 @@ jobs:
         with:
           targets: aarch64-linux-android
 
+      - name: Install Linux WebView dependencies for tests
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+
       - name: Cache Cargo build
         uses: Swatinem/rust-cache@v2
         with:
@@ -191,6 +204,9 @@ jobs:
           key_alias = "lately"
           key_password = "latelytest"
           EOF
+
+      - name: Run Rust unit tests
+        run: cargo test --locked
 
       - name: Build release APK
         run: dx build --platform android --target aarch64-linux-android --release

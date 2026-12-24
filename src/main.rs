@@ -18,15 +18,8 @@ use refresh::{Card, HomeData, SectionCount, SectionData};
 use settings::SettingsForm;
 use std::collections::HashMap;
 
-const MAIN_CSS: Asset = asset!("/assets/main.css");
-
 /// Pseudo section id used by the desktop Saved page.
 const SAVED_ID: i64 = -1;
-
-const FONT_MASTHEAD: Asset = asset!("/assets/fonts/UnifrakturMaguntia-Book.ttf");
-const FONT_HEADLINE: Asset = asset!("/assets/fonts/playfair-display.ttf");
-const FONT_TEXT: Asset = asset!("/assets/fonts/STIXTwoText-Regular.ttf");
-const FONT_TEXT_SEMIBOLD: Asset = asset!("/assets/fonts/STIXTwoText-SemiBold.ttf");
 
 #[derive(Clone, Copy, PartialEq)]
 enum Theme {
@@ -56,6 +49,7 @@ fn load_theme() -> (Theme, bool) {
     let saved = db::with_conn(|c| db::setting_get(c, "theme"))
         .ok()
         .flatten();
+    platform::diag("startup: stage=theme_loaded");
     match Theme::from_setting(saved.as_deref()) {
         Some(t) => (t, true),
         None => (Theme::Paper, false),
@@ -89,6 +83,8 @@ struct TranslateUi {
     busy: bool,
     error: Option<String>,
     map: HashMap<String, String>,
+    /// Incremented on every reset/navigation so a late response is ignored.
+    generation: u64,
 }
 
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -106,7 +102,19 @@ enum BriefJob {
     Reader(i64),
 }
 
+static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
 fn main() {
+    let _ = START.set(std::time::Instant::now());
+    std::panic::set_hook(Box::new(|info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_else(|| "unknown".to_string());
+        // Secret-safe: log the category and source location only, never payloads.
+        platform::diag(&format!("panic category=rust_panic location={loc}"));
+    }));
+    platform::diag("startup: stage=main");
     #[cfg(all(feature = "desktop", not(feature = "mobile")))]
     launch_desktop();
     #[cfg(not(all(feature = "desktop", not(feature = "mobile"))))]
@@ -125,6 +133,8 @@ fn launch_desktop() {
         .with_title("Lately")
         .with_inner_size(LogicalSize::new(1200.0, 760.0))
         .with_min_inner_size(LogicalSize::new(480.0, 560.0))
+        .with_transparent(false)
+        .with_background_color((0, 0, 0, 255))
         // With no saved theme, let the title bar follow Windows until the app decides.
         .with_theme(saved.then(|| platform::window_theme(theme == Theme::Paper)));
     let cfg = shell::platform_config(shell::index_html()).with_window(window);
@@ -151,6 +161,16 @@ fn start_worker(mut state: Signal<HomeData, SyncStorage>) {
         let data = refresh::run();
         state.set(data);
     });
+}
+
+/// Show cached stories at once, then refresh in the background.
+fn bootstrap(mut home: Signal<HomeData, SyncStorage>) {
+    refresh::ensure_db();
+    if let Some(mut cached) = refresh::from_db() {
+        cached.loading = true;
+        home.set(cached);
+    }
+    start_worker(home);
 }
 
 /// Mark `state` as loading and start a feed refresh. Ignore taps while loading.
@@ -195,7 +215,11 @@ fn load_section(section_id: i64, name: String, mut section: Signal<SectionData, 
     section.set(SectionData::loading(section_id, title));
     std::thread::spawn(move || {
         let data = refresh::section_data(section_id);
-        section.set(data);
+        // Ignore a late result if the user already moved to another section.
+        let mut s = section.write();
+        if s.section_id == section_id {
+            *s = data;
+        }
     });
 }
 
@@ -316,6 +340,10 @@ fn open_article(
         std::thread::spawn(move || {
             let res = reader::fetch_and_store(id);
             let mut r = reader_sig.write();
+            // Never apply a late fetch to a different article.
+            if r.article.as_ref().map(|a| a.id) != Some(id) {
+                return;
+            }
             r.loading = false;
             match res {
                 Ok((paragraphs, byline)) => {
@@ -506,8 +534,58 @@ fn reset_translate(mut ui: Signal<TranslateUi, SyncStorage>) {
         u.active = false;
         u.busy = false;
         u.error = None;
+        u.generation = u.generation.wrapping_add(1);
     }
     let _ = document::eval(DISARM_JS);
+}
+
+/// Build translation blocks from the Rust-owned screen state. The WebView DOM
+/// only supplies which keys are visible; the text never comes from the DOM.
+fn blocks_for_screen(
+    screen: &Screen,
+    home: &HomeData,
+    section: &SectionData,
+    rd: &ReaderData,
+) -> Vec<translate::RawBlock> {
+    let mut out = Vec::new();
+    match screen {
+        Screen::Home => {
+            if let Some(lead) = &home.lead {
+                out.extend(translate::card_blocks(lead.id, &lead.title, &lead.excerpt));
+            }
+            for c in &home.briefs {
+                out.extend(translate::card_blocks(c.id, &c.title, &c.excerpt));
+            }
+        }
+        Screen::Section(_) => {
+            for c in &section.cards {
+                out.extend(translate::card_blocks(c.id, &c.title, &c.excerpt));
+            }
+        }
+        Screen::Reader(_) => {
+            if let Some(a) = &rd.article {
+                if rd.loading {
+                    // While loading only the headline is rendered.
+                    let t = a.title.trim();
+                    if !t.is_empty() {
+                        out.push(translate::RawBlock {
+                            key: format!("a{}:h", a.id),
+                            text: t.to_string(),
+                        });
+                    }
+                } else {
+                    out.extend(translate::reader_blocks(
+                        a.id,
+                        &a.title,
+                        &a.excerpt,
+                        &a.paragraphs,
+                    ));
+                }
+            }
+        }
+        Screen::Settings => {}
+    }
+    out
 }
 
 /// Listen for scroll-away events from the page script.
@@ -522,45 +600,66 @@ fn install_translate_bridge(ui: Signal<TranslateUi, SyncStorage>) {
     });
 }
 
-fn translate_toggle(mut ui: Signal<TranslateUi, SyncStorage>) {
+fn translate_toggle(
+    mut ui: Signal<TranslateUi, SyncStorage>,
+    screen: Screen,
+    home: HomeData,
+    section: SectionData,
+    rd: ReaderData,
+) {
     let (active, busy) = {
         let u = ui.read();
         (u.active, u.busy)
     };
-    if active || busy {
+    if active {
         reset_translate(ui);
         return;
     }
-    {
+    if !translate::can_start_request(active, busy) {
+        // Ignore repeated taps while a request is in flight.
+        return;
+    }
+    let all_blocks = blocks_for_screen(&screen, &home, &section, &rd);
+    if all_blocks.is_empty() {
+        let mut u = ui.write();
+        u.error = Some("Nothing to translate here.".to_string());
+        platform::diag("translate: reason=no_text_blocks_on_screen");
+        return;
+    }
+    let generation = {
         let mut u = ui.write();
         u.busy = true;
         u.error = None;
-    }
+        u.generation
+    };
     spawn(async move {
         let script = platform::visible_blocks_js();
         let res = document::eval(script).join::<serde_json::Value>().await;
-        let blocks = match res {
-            Ok(v) => translate::blocks_from_json(&v),
-            Err(_) => Vec::new(),
-        };
+        let visible_keys = res
+            .ok()
+            .map(|v| translate::keys_from_json(&v))
+            .unwrap_or_default();
+        let (blocks, reason) = translate::choose_blocks(&all_blocks, &visible_keys);
+        platform::diag(&format!("translate: reason={reason} blocks={}", blocks.len()));
         if blocks.is_empty() {
             let mut u = ui.write();
-            u.busy = false;
-            u.error = Some("Nothing to translate here.".to_string());
-            let _ = document::eval(DISARM_JS);
+            if translate::result_is_current(u.generation, generation) {
+                u.busy = false;
+                u.error = Some("Nothing to translate here.".to_string());
+            }
             return;
         }
         let cached = translate::cached(&blocks);
         let missing: Vec<translate::RawBlock> = blocks
             .iter()
             .filter(|b| !cached.contains_key(&b.key))
-            .map(|b| translate::RawBlock {
-                key: b.key.clone(),
-                text: b.text.clone(),
-            })
+            .cloned()
             .collect();
         {
             let mut u = ui.write();
+            if !translate::result_is_current(u.generation, generation) {
+                return;
+            }
             u.map.extend(cached);
             if missing.is_empty() {
                 u.busy = false;
@@ -574,6 +673,9 @@ fn translate_toggle(mut ui: Signal<TranslateUi, SyncStorage>) {
         std::thread::spawn(move || {
             let res = translate::translate_blocks(&missing);
             let mut u = ui.write();
+            if !translate::result_is_current(u.generation, generation) {
+                return;
+            }
             u.busy = false;
             match res {
                 Ok(map) => {
@@ -590,12 +692,7 @@ fn translate_toggle(mut ui: Signal<TranslateUi, SyncStorage>) {
 }
 
 fn block_text(key: &str, english: &str, tr: &TranslateUi) -> (String, &'static str) {
-    if tr.active {
-        if let Some(ar) = tr.map.get(key) {
-            return (ar.clone(), "rtl");
-        }
-    }
-    (english.to_string(), "ltr")
+    translate::render_block(tr.active, &tr.map, key, english)
 }
 
 // ---------- Screens ----------
@@ -608,6 +705,7 @@ fn lead_story(
 ) -> Element {
     let id = card.id;
     let image = card.image.clone();
+    let why = card.why.clone();
     let hk = format!("a{}:h", card.id);
     let dk = format!("a{}:d", card.id);
     let (title, hdir) = block_text(&hk, &card.title, &tr);
@@ -616,7 +714,12 @@ fn lead_story(
         article {
             class: "lead tappable",
             onclick: move |_| open_article(id, trail, reader_sig),
-            div { class: "kicker", "{card.section}" }
+            div { class: "kicker",
+                "{card.section}"
+                if let Some(w) = why {
+                    span { class: "why", " · {w}" }
+                }
+            }
             h2 {
                 class: "lead-headline",
                 "data-tblock": "{hk}",
@@ -655,6 +758,7 @@ fn brief_story(
     let id = card.id;
     // Home cards carry images on desktop only.
     let image = card.image.clone();
+    let why = card.why.clone();
     let hk = format!("a{}:h", card.id);
     let dk = format!("a{}:d", card.id);
     let (title, hdir) = block_text(&hk, &card.title, &tr);
@@ -671,7 +775,12 @@ fn brief_story(
                     figcaption { class: "photo-credit", "Photo: {card.source}" }
                 }
             }
-            div { class: "kicker", "{card.section}" }
+            div { class: "kicker",
+                "{card.section}"
+                if let Some(w) = why {
+                    span { class: "why", " · {w}" }
+                }
+            }
             h3 {
                 class: "brief-headline",
                 "data-tblock": "{hk}",
@@ -1132,7 +1241,7 @@ fn SettingsScreen() -> Element {
 
 #[component]
 fn App() -> Element {
-    let (initial_theme, saved_theme) = load_theme();
+    let (initial_theme, saved_theme) = use_hook(load_theme);
     let mut theme = use_signal(move || initial_theme);
     use_context_provider(|| theme);
     let mut theme_saved = use_signal(move || saved_theme);
@@ -1142,7 +1251,15 @@ fn App() -> Element {
     let translate_ui = use_signal_sync(TranslateUi::default);
     let summaries = use_signal_sync(SummaryUi::default);
     let trail = use_signal(|| vec![Screen::Home]);
-    use_hook(move || start_worker(home));
+    use_hook(move || {
+        platform::diag("startup: stage=app_mount");
+        bootstrap(home);
+        let elapsed = START
+            .get()
+            .map(|s| s.elapsed().as_millis())
+            .unwrap_or(0);
+        platform::diag(&format!("timing: first_render_ms={elapsed}"));
+    });
     use_hook(move || install_back_listener(trail, home, section));
     use_hook(move || install_translate_bridge(translate_ui));
     // On first launch (no saved override), follow the system appearance.
@@ -1183,13 +1300,6 @@ fn App() -> Element {
 
     let desktop_css = platform::desktop_css();
 
-    let font_css = format!(
-        "@font-face {{ font-family: 'UnifrakturMaguntia'; src: url('{FONT_MASTHEAD}') format('truetype'); font-weight: 400; font-style: normal; font-display: swap; }}\n\
-         @font-face {{ font-family: 'Playfair Display'; src: url('{FONT_HEADLINE}') format('truetype'); font-weight: 400 900; font-style: normal; font-display: swap; }}\n\
-         @font-face {{ font-family: 'STIX Two Text'; src: url('{FONT_TEXT}') format('truetype'); font-weight: 400; font-style: normal; font-display: swap; }}\n\
-         @font-face {{ font-family: 'STIX Two Text'; src: url('{FONT_TEXT_SEMIBOLD}') format('truetype'); font-weight: 600; font-style: normal; font-display: swap; }}"
-    );
-
     let screen = trail.read().last().cloned().unwrap_or(Screen::Home);
     let is_home = screen == Screen::Home;
     let show_translate = screen != Screen::Settings;
@@ -1229,14 +1339,17 @@ fn App() -> Element {
     let (brief_open, brief_busy, brief_text, brief_err) = summary_view(&sums, "home");
     let tr_on = tr.active;
     let tr_busy = tr.busy;
+    let tr_screen = screen.clone();
+    let tr_home = home_data.clone();
+    let tr_sec = sec_data.clone();
+    let tr_rd = rd.clone();
 
     rsx! {
         document::Title { "Lately" }
         document::Meta {
             name: "viewport",
-            content: "width=device-width, initial-scale=1.0, viewport-fit=cover",
+            content: "width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content",
         }
-        style { dangerous_inner_html: "{font_css}" }
         if !desktop_css.is_empty() {
             style { dangerous_inner_html: "{desktop_css}" }
         }
@@ -1405,7 +1518,15 @@ fn App() -> Element {
                         class: if tr_on { "tr-btn tr-on" } else { "tr-btn" },
                         r#type: "button",
                         aria_label: "Translate the visible text to Arabic",
-                        onclick: move |_| translate_toggle(translate_ui),
+                        onclick: move |_| {
+                            translate_toggle(
+                                translate_ui,
+                                tr_screen.clone(),
+                                tr_home.clone(),
+                                tr_sec.clone(),
+                                tr_rd.clone(),
+                            )
+                        },
                         if tr_busy { "…" } else { "AR" }
                     }
                 }

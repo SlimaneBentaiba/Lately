@@ -96,6 +96,12 @@ CREATE TABLE IF NOT EXISTS summaries (
     key TEXT PRIMARY KEY,
     text TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS source_status (
+    source_id INTEGER PRIMARY KEY,
+    last_attempt INTEGER NOT NULL DEFAULT 0,
+    last_success INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT ''
+);
 ";
 
 static DB: OnceLock<Mutex<Connection>> = OnceLock::new();
@@ -111,14 +117,7 @@ fn es(e: rusqlite::Error) -> String {
     e.to_string()
 }
 
-pub fn init(db_path: &Path) -> Result<(), String> {
-    if DB.get().is_some() {
-        return Ok(());
-    }
-    if let Some(parent) = db_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let conn = Connection::open(db_path).map_err(es)?;
+fn apply_migrations(conn: &Connection) -> Result<(), String> {
     conn.execute_batch("PRAGMA foreign_keys = ON;").map_err(es)?;
     conn.execute_batch(SCHEMA).map_err(es)?;
     // Migrations for databases created by older versions. Ignore "duplicate column".
@@ -128,9 +127,105 @@ pub fn init(db_path: &Path) -> Result<(), String> {
         "ALTER TABLE articles ADD COLUMN score_source TEXT NOT NULL DEFAULT ''",
         [],
     );
+    let _ = conn.execute(
+        "ALTER TABLE articles ADD COLUMN canonical_url TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    let _ = conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_articles_canonical ON articles(canonical_url)",
+        [],
+    );
+    migrate_settings(conn);
+    Ok(())
+}
+
+pub fn init(db_path: &Path) -> Result<(), String> {
+    if DB.get().is_some() {
+        return Ok(());
+    }
+    if let Some(parent) = db_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let conn = Connection::open(db_path).map_err(es)?;
+    apply_migrations(&conn)?;
     seed(&conn)?;
     let _ = DB.set(Mutex::new(conn));
     Ok(())
+}
+
+/// One-time, backward-compatible move of the single legacy API key to the
+/// provider that was selected when the old settings were saved. Legacy rows
+/// are never deleted. If the old provider cannot be determined, the key stays
+/// as an unassigned legacy credential and the user is asked to assign it.
+pub(crate) fn migrate_settings(conn: &Connection) {
+    if meta_get(conn, "settings_schema_version")
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("2")
+    {
+        return;
+    }
+    let legacy_key = setting_get(conn, "ai_api_key")
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if !legacy_key.is_empty() {
+        let preset = setting_get(conn, "ai_preset")
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let known = crate::ai::PRESETS.iter().any(|p| p.id == preset);
+        if known {
+            let key_name = format!("ai_provider.{preset}.api_key");
+            let existing = setting_get(conn, &key_name)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            if existing.trim().is_empty() {
+                let _ = setting_set(conn, &key_name, &legacy_key);
+            }
+            if let Ok(Some(base)) = setting_get(conn, "ai_base_url") {
+                let base = base.trim();
+                let base_name = format!("ai_provider.{preset}.base_url");
+                let existing = setting_get(conn, &base_name)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                if !base.is_empty() && existing.trim().is_empty() {
+                    let _ = setting_set(conn, &base_name, base);
+                }
+            }
+            if let Ok(Some(model)) = setting_get(conn, "ai_model") {
+                let model = model.trim();
+                let model_name = format!("ai_provider.{preset}.model");
+                let existing = setting_get(conn, &model_name)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                if !model.is_empty() && existing.trim().is_empty() {
+                    let _ = setting_set(conn, &model_name, model);
+                }
+            }
+        } else {
+            // Provider is not known: keep the key as unassigned, never drop it.
+            let _ = meta_set(conn, "legacy_key_unassigned", "1");
+        }
+    }
+    let _ = meta_set(conn, "settings_schema_version", "2");
+}
+
+#[cfg(test)]
+/// In-memory database with the full schema for unit tests.
+pub fn memory_conn() -> Connection {
+    let conn = Connection::open_in_memory().expect("open memory database");
+    apply_migrations(&conn).expect("migrate memory database");
+    seed(&conn).expect("seed memory database");
+    conn
 }
 
 pub fn with_conn<T>(f: impl FnOnce(&mut Connection) -> Result<T, String>) -> Result<T, String> {
@@ -233,6 +328,7 @@ pub fn meta_set(conn: &Connection, key: &str, value: &str) -> Result<(), String>
 
 pub struct NewArticle {
     pub url: String,
+    pub canonical_url: String,
     pub dedupe_key: String,
     pub title: String,
     pub excerpt: String,
@@ -256,6 +352,9 @@ fn find_id(conn: &Connection, column: &str, value: &str) -> Result<Option<i64>, 
 /// Insert an article, or merge it into an existing copy of the same story.
 pub fn insert_article(conn: &Connection, a: &NewArticle) -> Result<i64, String> {
     let mut existing = find_id(conn, "url", &a.url)?;
+    if existing.is_none() && !a.canonical_url.is_empty() {
+        existing = find_id(conn, "canonical_url", &a.canonical_url)?;
+    }
     if existing.is_none() {
         existing = find_id(conn, "dedupe_key", &a.dedupe_key)?;
     }
@@ -264,6 +363,12 @@ pub fn insert_article(conn: &Connection, a: &NewArticle) -> Result<i64, String> 
             "INSERT OR IGNORE INTO article_sources (article_id, source_id) VALUES (?1, ?2)",
             params![id, a.source_id],
         );
+        if !a.canonical_url.is_empty() {
+            let _ = conn.execute(
+                "UPDATE articles SET canonical_url = ?1 WHERE id = ?2 AND canonical_url = ''",
+                params![a.canonical_url, id],
+            );
+        }
         if let Some(img) = &a.image_url {
             let _ = conn.execute(
                 "UPDATE articles SET image_url = ?1 WHERE id = ?2 AND (image_url IS NULL OR image_url = '')",
@@ -279,10 +384,11 @@ pub fn insert_article(conn: &Connection, a: &NewArticle) -> Result<i64, String> 
         return Ok(id);
     }
     conn.execute(
-        "INSERT INTO articles (url, dedupe_key, title, excerpt, source_name, section_id, published_at, fetched_at, image_url)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO articles (url, canonical_url, dedupe_key, title, excerpt, source_name, section_id, published_at, fetched_at, image_url)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             a.url,
+            a.canonical_url,
             a.dedupe_key,
             a.title,
             a.excerpt,
@@ -301,6 +407,27 @@ pub fn insert_article(conn: &Connection, a: &NewArticle) -> Result<i64, String> 
     )
     .map_err(es)?;
     Ok(id)
+}
+
+/// Record the result of fetching one source, so a failed source never looks fresh.
+pub fn source_status_set(
+    conn: &Connection,
+    source_id: i64,
+    ok: bool,
+    error_category: &str,
+    ts: i64,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO source_status (source_id, last_attempt, last_success, last_error)
+         VALUES (?1, ?2, CASE WHEN ?3 THEN ?2 ELSE 0 END, ?4)
+         ON CONFLICT(source_id) DO UPDATE SET
+           last_attempt = excluded.last_attempt,
+           last_success = CASE WHEN ?3 THEN excluded.last_attempt ELSE source_status.last_success END,
+           last_error = excluded.last_error",
+        params![source_id, ts, if ok { 1i64 } else { 0i64 }, error_category],
+    )
+    .map_err(es)?;
+    Ok(())
 }
 
 pub struct ArticleRow {
@@ -666,6 +793,38 @@ pub fn pending_score_articles(
             "SELECT a.id, a.title, a.excerpt, s.name
              FROM articles a JOIN sections s ON s.id = a.section_id
              WHERE a.read = 0 AND a.published_at >= ?1 AND a.score_source = ''
+             ORDER BY a.published_at DESC
+             LIMIT ?2",
+        )
+        .map_err(es)?;
+    let rows = stmt
+        .query_map(params![min_published, limit], |r| {
+            Ok(ScoreRow {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                excerpt: r.get(2)?,
+                section_name: r.get(3)?,
+            })
+        })
+        .map_err(es)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(es)?);
+    }
+    Ok(out)
+}
+
+/// Unread articles whose score can still be refined by AI.
+pub fn ai_score_candidates(
+    conn: &Connection,
+    min_published: i64,
+    limit: i64,
+) -> Result<Vec<ScoreRow>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT a.id, a.title, a.excerpt, s.name
+             FROM articles a JOIN sections s ON s.id = a.section_id
+             WHERE a.read = 0 AND a.published_at >= ?1 AND a.score_source != 'ai'
              ORDER BY a.published_at DESC
              LIMIT ?2",
         )

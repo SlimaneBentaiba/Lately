@@ -38,24 +38,19 @@ if [ ! -d "$src" ]; then
   echo "ERROR: icon source folder not found: $src" >&2
   exit 1
 fi
-if [ ! -f tools/android-scale-icons.py ]; then
-  echo "ERROR: tools/android-scale-icons.py not found" >&2
-  exit 1
-fi
-
-if ! python3 -c 'import PIL' >/dev/null 2>&1; then
-  sudo apt-get update -qq
-  sudo apt-get install -y -qq python3-pil
-fi
-
-# Legacy icons and adaptive foregrounds.
+# Legacy icons and adaptive foregrounds. The PNGs in assets/android-icon are
+# already scaled so the logo is 90% of its background and centered.
 rm -f "$res"/mipmap-*/ic_launcher.webp
 for d in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
   mkdir -p "$res/mipmap-$d"
-  cp "$src/mipmap-$d/ic_launcher.png" "$res/mipmap-$d/ic_launcher.png"
-  cp "$src/mipmap-$d/ic_launcher_foreground.png" "$res/mipmap-$d/ic_launcher_foreground.png"
+  for f in ic_launcher.png ic_launcher_foreground.png; do
+    if [ ! -f "$src/mipmap-$d/$f" ]; then
+      echo "ERROR: icon not found: $src/mipmap-$d/$f" >&2
+      exit 1
+    fi
+    cp "$src/mipmap-$d/$f" "$res/mipmap-$d/$f"
+  done
 done
-python3 tools/android-scale-icons.py "$res"
 
 # Adaptive icon with a black background.
 mkdir -p "$res/mipmap-anydpi-v26" "$res/drawable" "$res/values" "$res/values-v31"
@@ -95,6 +90,7 @@ cat > "$res/values-v31/styles.xml" <<'EOF'
 <resources>
     <style name="AppTheme" parent="@style/Theme.AppCompat.Light.NoActionBar">
         <item name="android:windowSplashScreenBackground">#000000</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">#000000</item>
         <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher_foreground</item>
         <item name="android:windowBackground">@drawable/lately_launch</item>
         <item name="android:statusBarColor">#000000</item>

@@ -176,12 +176,16 @@
         border-bottom: var(--rule-hair) solid var(--rule);
     }
 
-    /* ----- Reader: one centered column ----- */
+    /* ----- Reader: comfortable measure, centered ----- */
 
     .reader {
-        max-width: 720px;
+        max-width: 700px;
         margin-left: auto;
         margin-right: auto;
+    }
+
+    .reader-body {
+        max-width: 680px;
     }
 
     /* ----- Settings: AI provider | Interests ----- */
@@ -213,14 +217,51 @@
 }
 
 @media (min-width: 1180px) {
-    .front-main,
     .section-list {
         grid-template-columns: repeat(3, minmax(0, 1fr));
     }
 
-    /* The lead takes two columns and two rows; two stories stack beside it. */
-    .front-main > .lead,
     .section-list > .brief:first-child {
         grid-row: span 2;
+    }
+
+    /* Desktop shell: editorial column + Inside rail. */
+    .front {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) clamp(230px, 24vw, 300px);
+        column-gap: calc(var(--col-pad) * 2);
+        align-items: start;
+    }
+
+    .front-main {
+        grid-column: 1;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .front-main > .lead {
+        grid-column: span 2;
+        grid-row: auto;
+    }
+
+    .front > .inside {
+        grid-column: 2;
+        margin-top: 0;
+        padding-top: 0;
+        border-top: none;
+        border-left: var(--rule-hair) solid var(--rule);
+        padding-left: var(--col-pad);
+        position: sticky;
+        top: var(--sp-16);
+    }
+
+    .front .inside-list,
+    .front .footer-links {
+        display: block;
+    }
+}
+
+@media (min-width: 1480px) {
+    .section-list {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
     }
 }
