@@ -265,3 +265,47 @@
         grid-template-columns: repeat(4, minmax(0, 1fr));
     }
 }
+
+/* ----- Reader: two columns on wide screens ----- */
+
+@media (min-width: 1024px) {
+    .reader {
+        display: grid;
+        grid-template-columns: minmax(0, 1.75fr) minmax(0, 1fr);
+        column-gap: calc(var(--col-pad) * 2);
+        align-items: start;
+        max-width: 1200px;
+        margin-left: auto;
+        margin-right: auto;
+    }
+
+    .reader-main {
+        grid-column: 1;
+        grid-row: 1 / span 2;
+    }
+
+    .reader-main .reader-body {
+        max-width: 700px;
+    }
+
+    .reader-hero {
+        grid-column: 2;
+        grid-row: 1;
+        margin: 0;
+    }
+
+    .reader-side {
+        display: block;
+        grid-column: 2;
+        grid-row: 2;
+        margin-top: var(--sp-16);
+    }
+
+    .reader-related {
+        margin-top: 0;
+    }
+
+    .related-row {
+        padding: var(--sp-12) 0;
+    }
+}

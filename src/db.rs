@@ -570,6 +570,44 @@ pub fn section_articles(
     Ok(out)
 }
 
+/// Related stories for an article: same section first, then other sections,
+/// by relevance and recency. The article itself is excluded.
+pub fn related_articles(
+    conn: &Connection,
+    article_id: i64,
+    section_id: i64,
+    min_published: i64,
+    limit: i64,
+) -> Result<Vec<ArticleRow>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT a.id, a.title, a.excerpt, a.source_name, a.section_id, a.published_at, a.image_path, a.score,
+                    (SELECT COUNT(*) FROM article_sources x WHERE x.article_id = a.id), s.name
+             FROM articles a JOIN sections s ON s.id = a.section_id
+             WHERE a.id != ?1 AND a.published_at >= ?2
+             ORDER BY CASE WHEN a.section_id = ?3 THEN 0 ELSE 1 END, a.score DESC, a.published_at DESC
+             LIMIT ?4",
+        )
+        .map_err(es)?;
+    let rows = stmt
+        .query_map(params![article_id, min_published, section_id, limit], |r| {
+            Ok(ArticleRow {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                excerpt: r.get(2)?,
+                source_name: r.get(3)?,
+                section_id: r.get(4)?,
+                published_at: r.get(5)?,
+                image_path: r.get(6)?,
+                score: r.get(7)?,
+                source_count: r.get(8)?,
+                section_name: r.get(9)?,
+            })
+        })
+        .map_err(es)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(es)
+}
+
 /// Saved articles, newest first (desktop Saved page).
 pub fn saved_articles(conn: &Connection) -> Result<Vec<ArticleRow>, String> {
     let mut stmt = conn
@@ -603,6 +641,7 @@ pub struct ArticleFull {
     pub title: String,
     pub excerpt: String,
     pub source_name: String,
+    pub section_id: i64,
     pub section_name: String,
     pub published_at: i64,
     pub content: Option<String>,
@@ -614,7 +653,7 @@ pub struct ArticleFull {
 pub fn article_full(conn: &Connection, id: i64) -> Result<Option<ArticleFull>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT a.id, a.url, a.title, a.excerpt, a.source_name, s.name, a.published_at, a.content, a.byline, a.saved, a.image_path
+            "SELECT a.id, a.url, a.title, a.excerpt, a.source_name, a.section_id, s.name, a.published_at, a.content, a.byline, a.saved, a.image_path
              FROM articles a JOIN sections s ON s.id = a.section_id
              WHERE a.id = ?1",
         )
@@ -627,12 +666,13 @@ pub fn article_full(conn: &Connection, id: i64) -> Result<Option<ArticleFull>, S
             title: r.get(2).map_err(es)?,
             excerpt: r.get(3).map_err(es)?,
             source_name: r.get(4).map_err(es)?,
-            section_name: r.get(5).map_err(es)?,
-            published_at: r.get(6).map_err(es)?,
-            content: r.get(7).map_err(es)?,
-            byline: r.get(8).map_err(es)?,
-            saved: r.get::<_, i64>(9).map_err(es)? != 0,
-            image_path: r.get(10).map_err(es)?,
+            section_id: r.get(5).map_err(es)?,
+            section_name: r.get(6).map_err(es)?,
+            published_at: r.get(7).map_err(es)?,
+            content: r.get(8).map_err(es)?,
+            byline: r.get(9).map_err(es)?,
+            saved: r.get::<_, i64>(10).map_err(es)? != 0,
+            image_path: r.get(11).map_err(es)?,
         })),
         None => Ok(None),
     }

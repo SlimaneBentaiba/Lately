@@ -474,6 +474,8 @@ fn brief_box(
     text: Option<String>,
     err: Option<String>,
     extra_class: &str,
+    tkey: &str,
+    tr: TranslateUi,
 ) -> Element {
     if !open {
         return rsx! {};
@@ -490,9 +492,28 @@ fn brief_box(
         return rsx! { div { class: "{class} brief-err", "{e}" } };
     }
     if let Some(t) = text {
-        return rsx! { div { class: "{class}", "{t}" } };
+        let (shown, dir) = block_text(tkey, &t, &tr);
+        return rsx! {
+            div {
+                class: "{class}",
+                "data-tblock": "{tkey}",
+                dir: "{dir}",
+                lang: if dir == "rtl" { "ar" } else { "en" },
+                "{shown}"
+            }
+        };
     }
     rsx! { div { class: "{class}", "Writing…" } }
+}
+
+fn open_summary_text<'a>(sums: &'a SummaryUi, ui_key: &str) -> Option<&'a str> {
+    if !sums.open.get(ui_key).copied().unwrap_or(false) {
+        return None;
+    }
+    sums.text
+        .get(ui_key)
+        .map(String::as_str)
+        .filter(|t| !t.trim().is_empty())
 }
 
 // ---------- Translate button ----------
@@ -546,6 +567,7 @@ fn blocks_for_screen(
     home: &HomeData,
     section: &SectionData,
     rd: &ReaderData,
+    sums: &SummaryUi,
 ) -> Vec<translate::RawBlock> {
     let mut out = Vec::new();
     match screen {
@@ -556,14 +578,24 @@ fn blocks_for_screen(
             for c in &home.briefs {
                 out.extend(translate::card_blocks(c.id, &c.title, &c.excerpt));
             }
+            if let Some(t) = open_summary_text(sums, "home") {
+                out.extend(translate::summary_blocks("brief:home", t));
+            }
         }
-        Screen::Section(_) => {
+        Screen::Section(id) => {
             for c in &section.cards {
                 out.extend(translate::card_blocks(c.id, &c.title, &c.excerpt));
+            }
+            let ui_key = format!("section:{id}");
+            if let Some(t) = open_summary_text(sums, &ui_key) {
+                let tkey = format!("brief:section:{id}");
+                out.extend(translate::summary_blocks(&tkey, t));
             }
         }
         Screen::Reader(_) => {
             if let Some(a) = &rd.article {
+                let ui_key = format!("reader:{}", a.id);
+                let summary = open_summary_text(sums, &ui_key);
                 if rd.loading {
                     // While loading only the headline is rendered.
                     let t = a.title.trim();
@@ -573,12 +605,19 @@ fn blocks_for_screen(
                             text: t.to_string(),
                         });
                     }
+                    if let Some(s) = summary {
+                        out.extend(translate::summary_blocks(
+                            &format!("a{}:s", a.id),
+                            s,
+                        ));
+                    }
                 } else {
                     out.extend(translate::reader_blocks(
                         a.id,
                         &a.title,
                         &a.excerpt,
                         &a.paragraphs,
+                        summary,
                     ));
                 }
             }
@@ -606,6 +645,7 @@ fn translate_toggle(
     home: HomeData,
     section: SectionData,
     rd: ReaderData,
+    sums: SummaryUi,
 ) {
     let (active, busy) = {
         let u = ui.read();
@@ -619,7 +659,7 @@ fn translate_toggle(
         // Ignore repeated taps while a request is in flight.
         return;
     }
-    let all_blocks = blocks_for_screen(&screen, &home, &section, &rd);
+    let all_blocks = blocks_for_screen(&screen, &home, &section, &rd, &sums);
     if all_blocks.is_empty() {
         let mut u = ui.write();
         u.error = Some("Nothing to translate here.".to_string());
@@ -837,6 +877,7 @@ fn section_page(
     let (open, busy, text, err) = summary_view(&summaries(), &key);
     let key_btn = key.clone();
     let section_id = sec.section_id;
+    let brief_tkey = format!("brief:section:{section_id}");
     // Only the desktop Saved page has a negative id.
     let is_saved = section_id < 0;
     rsx! {
@@ -856,7 +897,7 @@ fn section_page(
                     }
                 }
             }
-            {brief_box(open, busy, text, err, "")}
+            {brief_box(open, busy, text, err, "", &brief_tkey, tr.clone())}
             if sec.loading && sec.cards.is_empty() {
                 div { class: "loading", "Loading stories…" }
             } else if sec.cards.is_empty() {
@@ -868,6 +909,35 @@ fn section_page(
                     for card in sec.cards.clone() {
                         {brief_story(card, trail, reader_sig, tr.clone())}
                     }
+                }
+            }
+        }
+    }
+}
+
+fn related_story(
+    card: Card,
+    trail: Signal<Vec<Screen>>,
+    reader_sig: Signal<ReaderData, SyncStorage>,
+) -> Element {
+    let id = card.id;
+    let title = card.title.clone();
+    let source = card.source.clone();
+    let image = card.image.clone();
+    rsx! {
+        li { class: "related-item",
+            button {
+                class: "related-row",
+                r#type: "button",
+                onclick: move |_| open_article(id, trail, reader_sig),
+                if let Some(src) = image {
+                    div { class: "related-thumb",
+                        img { src: "{src}", alt: "{title}", decoding: "async" }
+                    }
+                }
+                div { class: "related-text",
+                    h4 { class: "related-headline", "{title}" }
+                    div { class: "related-meta", "{source}" }
                 }
             }
         }
@@ -897,9 +967,11 @@ fn reader_page(
         "Full text is not available. Open the original page.".to_string()
     });
     let extra_note = rd.note.clone();
+    let related = rd.related.clone();
 
     let hk = format!("a{}:h", a.id);
     let dk = format!("a{}:d", a.id);
+    let sum_tkey = format!("a{}:s", a.id);
     let (title, hdir) = block_text(&hk, &a.title, &tr);
     let (excerpt, edir) = block_text(&dk, &a.excerpt, &tr);
     let mut paras: Vec<(String, String, &'static str)> = Vec::new();
@@ -916,76 +988,88 @@ fn reader_page(
     rsx! {
         main { class: "reader",
             if let Some(img) = a.image.clone() {
-                figure { class: "hero-figure",
+                figure { class: "hero-figure reader-hero",
                     div { class: "hero-frame",
                         img { src: "{img}", alt: "{a.title}", decoding: "async" }
                     }
                     figcaption { class: "photo-credit", "Photo: {a.source}" }
                 }
             }
-            div { class: "kicker", "{a.section}" }
-            h2 {
-                class: "reader-headline",
-                "data-tblock": "{hk}",
-                dir: "{hdir}",
-                lang: if hdir == "rtl" { "ar" } else { "en" },
-                "{title}"
-            }
-            div { class: "reader-byline", "{byline_line}" }
-            {brief_box(sum_open, sum_busy, sum_text, sum_err, "reader-summary")}
-            if rd.loading {
-                div { class: "loading", "Opening article…" }
-            } else if has_text {
-                div { class: "reader-body", lang: "en",
-                    for (pk, pt, pd) in paras {
-                        p {
-                            "data-tblock": "{pk}",
-                            dir: "{pd}",
-                            lang: if pd == "rtl" { "ar" } else { "en" },
-                            "{pt}"
+            div { class: "reader-main",
+                div { class: "kicker", "{a.section}" }
+                h2 {
+                    class: "reader-headline",
+                    "data-tblock": "{hk}",
+                    dir: "{hdir}",
+                    lang: if hdir == "rtl" { "ar" } else { "en" },
+                    "{title}"
+                }
+                div { class: "reader-byline", "{byline_line}" }
+                {brief_box(sum_open, sum_busy, sum_text, sum_err, "reader-summary", &sum_tkey, tr.clone())}
+                if rd.loading {
+                    div { class: "loading", "Opening article…" }
+                } else if has_text {
+                    div { class: "reader-body", lang: "en",
+                        for (pk, pt, pd) in paras {
+                            p {
+                                "data-tblock": "{pk}",
+                                dir: "{pd}",
+                                lang: if pd == "rtl" { "ar" } else { "en" },
+                                "{pt}"
+                            }
                         }
                     }
+                    if let Some(n) = extra_note {
+                        div { class: "notice reader-note", "{n}" }
+                    }
+                } else {
+                    if !a.excerpt.is_empty() {
+                        p {
+                            class: "deck reader-excerpt",
+                            "data-tblock": "{dk}",
+                            dir: "{edir}",
+                            lang: if edir == "rtl" { "ar" } else { "en" },
+                            "{excerpt}"
+                        }
+                    }
+                    div { class: "notice reader-note", "{note}" }
                 }
-                if let Some(n) = extra_note {
-                    div { class: "notice reader-note", "{n}" }
-                }
-            } else {
-                if !a.excerpt.is_empty() {
-                    p {
-                        class: "deck reader-excerpt",
-                        "data-tblock": "{dk}",
-                        dir: "{edir}",
-                        lang: if edir == "rtl" { "ar" } else { "en" },
-                        "{excerpt}"
+                div { class: "reader-actions",
+                    button {
+                        class: "action-btn",
+                        r#type: "button",
+                        onclick: move |_| toggle_save(a_id, reader_sig),
+                        if a.saved { "Saved" } else { "Save" }
+                    }
+                    button {
+                        class: "action-btn",
+                        r#type: "button",
+                        onclick: move |_| not_interested(a_id, trail, home, section),
+                        "Not interested"
+                    }
+                    button {
+                        class: "action-btn",
+                        r#type: "button",
+                        disabled: sum_busy,
+                        onclick: move |_| toggle_brief(sum_key_btn.clone(), summaries, BriefJob::Reader(a_id)),
+                        if sum_open { "Hide summary" } else { "Summarize" }
+                    }
+                    button {
+                        class: "action-btn",
+                        r#type: "button",
+                        onclick: move |_| reader::open_url(&url),
+                        "Open original"
                     }
                 }
-                div { class: "notice reader-note", "{note}" }
             }
-            div { class: "reader-actions",
-                button {
-                    class: "action-btn",
-                    r#type: "button",
-                    onclick: move |_| toggle_save(a_id, reader_sig),
-                    if a.saved { "Saved" } else { "Save" }
-                }
-                button {
-                    class: "action-btn",
-                    r#type: "button",
-                    onclick: move |_| not_interested(a_id, trail, home, section),
-                    "Not interested"
-                }
-                button {
-                    class: "action-btn",
-                    r#type: "button",
-                    disabled: sum_busy,
-                    onclick: move |_| toggle_brief(sum_key_btn.clone(), summaries, BriefJob::Reader(a_id)),
-                    if sum_open { "Hide summary" } else { "Summarize" }
-                }
-                button {
-                    class: "action-btn",
-                    r#type: "button",
-                    onclick: move |_| reader::open_url(&url),
-                    "Open original"
+            if !related.is_empty() {
+                aside { class: "reader-side reader-related",
+                    h3 { class: "related-title", "Related Stories" }
+                    ul { class: "related-list",
+                        for card in related {
+                            {related_story(card, trail, reader_sig)}
+                        }
+                    }
                 }
             }
         }
@@ -1343,6 +1427,7 @@ fn App() -> Element {
     let tr_home = home_data.clone();
     let tr_sec = sec_data.clone();
     let tr_rd = rd.clone();
+    let tr_sums = sums.clone();
 
     rsx! {
         document::Title { "Lately" }
@@ -1433,7 +1518,7 @@ fn App() -> Element {
                                         if brief_open { "Hide brief" } else { "Brief" }
                                     }
                                 }
-                                {brief_box(brief_open, brief_busy, brief_text, brief_err, "")}
+                                {brief_box(brief_open, brief_busy, brief_text, brief_err, "", "brief:home", tr.clone())}
 
                                 if let Some(lead) = home_data.lead.clone() {
                                     {lead_story(lead, trail, reader_sig, tr.clone())}
@@ -1525,6 +1610,7 @@ fn App() -> Element {
                                 tr_home.clone(),
                                 tr_sec.clone(),
                                 tr_rd.clone(),
+                                tr_sums.clone(),
                             )
                         },
                         if tr_busy { "…" } else { "AR" }

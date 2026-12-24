@@ -31,11 +31,29 @@ pub fn card_blocks(id: i64, title: &str, excerpt: &str) -> Vec<RawBlock> {
     out
 }
 
+/// Blocks for a summary or brief box. The key matches the `data-tblock`
+/// attribute rendered by `brief_box`.
+pub fn summary_blocks(key: &str, text: &str) -> Vec<RawBlock> {
+    let mut out = Vec::new();
+    push_block(&mut out, key.to_string(), text);
+    out
+}
+
 /// Blocks for the Reader, built from the canonical Rust article state.
-/// Full body paragraphs are used when present; otherwise the excerpt is used.
-pub fn reader_blocks(id: i64, title: &str, excerpt: &str, paragraphs: &[String]) -> Vec<RawBlock> {
+/// Headline, optional summary and full body paragraphs are used when present;
+/// otherwise the excerpt is used.
+pub fn reader_blocks(
+    id: i64,
+    title: &str,
+    excerpt: &str,
+    paragraphs: &[String],
+    summary: Option<&str>,
+) -> Vec<RawBlock> {
     let mut out = Vec::new();
     push_block(&mut out, format!("a{id}:h"), title);
+    if let Some(s) = summary {
+        push_block(&mut out, format!("a{id}:s"), s);
+    }
     if paragraphs.is_empty() {
         push_block(&mut out, format!("a{id}:d"), excerpt);
     } else {
@@ -184,22 +202,40 @@ mod tests {
     #[test]
     fn full_body_blocks_use_paragraphs_not_excerpt() {
         let paras = vec!["First paragraph.".to_string(), "Second paragraph.".to_string()];
-        let blocks = reader_blocks(7, "Headline", "Short excerpt", &paras);
+        let blocks = reader_blocks(7, "Headline", "Short excerpt", &paras, None);
         let keys: Vec<&str> = blocks.iter().map(|b| b.key.as_str()).collect();
         assert_eq!(keys, vec!["a7:h", "a7:p0", "a7:p1"]);
         assert!(blocks.iter().all(|b| b.text != "Short excerpt"));
     }
 
     #[test]
+    fn reader_summary_is_included_as_a_block() {
+        let paras = vec!["First paragraph.".to_string()];
+        let blocks = reader_blocks(
+            7,
+            "Headline",
+            "Short excerpt",
+            &paras,
+            Some("Summary text."),
+        );
+        let keys: Vec<&str> = blocks.iter().map(|b| b.key.as_str()).collect();
+        assert_eq!(keys, vec!["a7:h", "a7:s", "a7:p0"]);
+        assert!(blocks.iter().any(|b| b.key == "a7:s" && b.text == "Summary text."));
+        let brief = summary_blocks("brief:home", "Morning brief.");
+        assert_eq!(brief.len(), 1);
+        assert_eq!(brief[0].key, "brief:home");
+    }
+
+    #[test]
     fn excerpt_only_blocks_include_excerpt() {
-        let blocks = reader_blocks(7, "Headline", "Short excerpt", &[]);
+        let blocks = reader_blocks(7, "Headline", "Short excerpt", &[], None);
         let keys: Vec<&str> = blocks.iter().map(|b| b.key.as_str()).collect();
         assert_eq!(keys, vec!["a7:h", "a7:d"]);
     }
 
     #[test]
     fn empty_or_whitespace_content_gives_no_blocks() {
-        assert!(reader_blocks(7, "  ", "\n", &[]).is_empty());
+        assert!(reader_blocks(7, "  ", "\n", &[], None).is_empty());
         assert!(card_blocks(1, "", "   ").is_empty());
         let (chosen, reason) = choose_blocks(&[], &[]);
         assert!(chosen.is_empty());
@@ -210,7 +246,7 @@ mod tests {
     fn offline_cached_translation_is_returned() {
         let conn = db::memory_conn();
         db::translation_set(&conn, "a7:p0", TARGET_LANG, "نص مترجم").unwrap();
-        let blocks = reader_blocks(7, "Headline", "", &["Some body text.".to_string()]);
+        let blocks = reader_blocks(7, "Headline", "", &["Some body text.".to_string()], None);
         let cached = cached_with(&conn, &blocks);
         assert_eq!(cached.get("a7:p0").map(String::as_str), Some("نص مترجم"));
         // A cached paragraph shows instantly without a network request.

@@ -537,12 +537,12 @@ pub fn run() -> HomeData {
     let ranked = rank_home(items, &section_ids, 10, now);
 
     // One-time reset when the image pipeline changes (old cache was grayscale
-    // and upscaled to 800px).
+    // and upscaled to 800px; now images stay full color at 800px max).
     if db::with_conn(|c| db::meta_get(c, "image_pipeline"))
         .ok()
         .flatten()
         .as_deref()
-        != Some("2")
+        != Some("3")
     {
         let _ = db::with_conn(|c| db::reset_images(c));
         if let Ok(rd) = std::fs::read_dir(&images_dir) {
@@ -550,7 +550,7 @@ pub fn run() -> HomeData {
                 let _ = std::fs::remove_file(e.path());
             }
         }
-        let _ = db::with_conn(|c| db::meta_set(c, "image_pipeline", "2"));
+        let _ = db::with_conn(|c| db::meta_set(c, "image_pipeline", "3"));
     }
 
     // Download images for the top stories that have none yet, limited to keep
@@ -720,6 +720,23 @@ pub fn section_data(section_id: i64) -> SectionData {
         name,
         cards,
     }
+}
+
+/// Related stories for the Reader side column: same section first, then other
+/// sections, with cached thumbnail images where available.
+pub fn related_cards(article_id: i64, section_id: i64, limit: usize) -> Vec<Card> {
+    ensure_db();
+    let now = db::now();
+    let min_published = now - 30 * 86400;
+    let images_dir = platform::image_cache_dir();
+    let items = db::with_conn(|c| {
+        db::related_articles(c, article_id, section_id, min_published, limit as i64)
+    })
+    .unwrap_or_default();
+    items
+        .iter()
+        .map(|a| to_card(a, &images_dir, now, true, None))
+        .collect()
 }
 
 /// Desktop Saved page: every saved article, newest first.
