@@ -7,6 +7,8 @@ use std::time::Duration;
 pub const MAX_FEED_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
+/// Retention window for "new" stories: 7 days.
+pub const RETENTION_SECONDS: i64 = 7 * 86400;
 
 pub fn build_client() -> Result<Client, String> {
     Client::builder()
@@ -24,6 +26,36 @@ pub struct FetchedEntry {
     pub excerpt: String,
     pub image_url: Option<String>,
     pub published_at: i64,
+    /// True when the feed had no usable date. Such entries are hidden from
+    /// Home and "New" counts until a real page date verifies them.
+    pub date_unverified: bool,
+}
+
+/// Metadata read from an article page.
+pub struct PageMeta {
+    pub image_url: Option<String>,
+    pub published_at: Option<i64>,
+}
+
+/// Add a 7-day `timespan` to GDELT DOC API URLs when it is missing.
+pub fn prepare_feed_url(url: &str) -> String {
+    let Ok(mut u) = Url::parse(url) else {
+        return url.to_string();
+    };
+    let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+    let path = u.path().to_ascii_lowercase();
+    let is_gdelt_doc = host.contains("gdeltproject.org")
+        && (path.contains("/doc/doc") || path.contains("/api/v2/doc"));
+    if !is_gdelt_doc {
+        return url.to_string();
+    }
+    let has_timespan = u
+        .query_pairs()
+        .any(|(k, _)| k.eq_ignore_ascii_case("timespan"));
+    if !has_timespan {
+        u.query_pairs_mut().append_pair("timespan", "7d");
+    }
+    u.to_string()
 }
 
 pub fn download_bytes(client: &Client, url: &str, max: usize) -> Option<Vec<u8>> {
@@ -41,8 +73,9 @@ pub fn download_bytes(client: &Client, url: &str, max: usize) -> Option<Vec<u8>>
 }
 
 pub fn fetch_feed(client: &Client, src: &SourceRow) -> Result<Vec<FetchedEntry>, String> {
-    let bytes =
-        download_bytes(client, &src.url, MAX_FEED_BYTES).ok_or_else(|| "download failed".to_string())?;
+    let feed_url = prepare_feed_url(&src.url);
+    let bytes = download_bytes(client, &feed_url, MAX_FEED_BYTES)
+        .ok_or_else(|| "download failed".to_string())?;
     let feed = feed_rs::parser::parse(&bytes[..]).map_err(|e| e.to_string())?;
     let now = crate::db::now();
     let mut out = Vec::new();
@@ -61,25 +94,31 @@ pub fn fetch_feed(client: &Client, src: &SourceRow) -> Result<Vec<FetchedEntry>,
         };
         let excerpt = excerpt_from(&e);
         let image_url = pick_image(&e);
-        let published_at = resolve_timestamp(
+        let resolved = resolve_timestamp(
             e.published.or(e.updated).map(|d| d.timestamp()),
             now,
         );
+        let (published_at, date_unverified) = match resolved {
+            Some(ts) => (ts, false),
+            None => (now, true),
+        };
         out.push(FetchedEntry {
             title,
             url,
             excerpt,
             image_url,
             published_at,
+            date_unverified,
         });
     }
     Ok(out)
 }
 
 /// Normalize an entry timestamp to UTC seconds. Missing or malformed
-/// timestamps fall back to now; far-future timestamps are clamped.
-pub fn resolve_timestamp(published: Option<i64>, now: i64) -> i64 {
-    published.unwrap_or(now).min(now + 3600)
+/// timestamps return `None` instead of pretending the story is new.
+/// Far-future timestamps are clamped.
+pub fn resolve_timestamp(published: Option<i64>, now: i64) -> Option<i64> {
+    published.map(|t| t.min(now + 3600))
 }
 
 fn pick_link(e: &Entry) -> Option<String> {
@@ -319,8 +358,8 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
     cut
 }
 
-/// Fetch the article page and read its og:image meta tag.
-pub fn fetch_og_image(client: &Client, page_url: &str) -> Option<String> {
+/// Fetch an article page and read its image and real publication date.
+pub fn fetch_page_meta(client: &Client, page_url: &str) -> Option<PageMeta> {
     let resp = client.get(page_url).send().ok()?.error_for_status().ok()?;
     let final_url = resp.url().clone();
     if let Some(len) = resp.content_length() {
@@ -333,13 +372,24 @@ pub fn fetch_og_image(client: &Client, page_url: &str) -> Option<String> {
         return None;
     }
     let html = String::from_utf8_lossy(&bytes);
-    let raw = find_meta_image(&html)?;
-    let resolved = Url::parse(final_url.as_str()).ok()?.join(&raw).ok()?;
-    if resolved.scheme() == "http" || resolved.scheme() == "https" {
-        Some(resolved.to_string())
-    } else {
-        None
-    }
+    let image_url = find_meta_image(&html).and_then(|raw| {
+        let resolved = Url::parse(final_url.as_str()).ok()?.join(&raw).ok()?;
+        if resolved.scheme() == "http" || resolved.scheme() == "https" {
+            Some(resolved.to_string())
+        } else {
+            None
+        }
+    });
+    let published_at = extract_published_at(&html);
+    Some(PageMeta {
+        image_url,
+        published_at,
+    })
+}
+
+/// Fetch the article page and read its og:image meta tag.
+pub fn fetch_og_image(client: &Client, page_url: &str) -> Option<String> {
+    fetch_page_meta(client, page_url).and_then(|m| m.image_url)
 }
 
 fn find_meta_image(html: &str) -> Option<String> {
@@ -371,6 +421,130 @@ fn find_meta_image(html: &str) -> Option<String> {
             }
         }
         search = end + 1;
+    }
+    None
+}
+
+/// Read a real publication date from page metadata. Order:
+/// `article:published_time`, JSON-LD `datePublished`, then `<time datetime>`.
+pub fn extract_published_at(html: &str) -> Option<i64> {
+    if let Some(ts) = find_meta_published(html) {
+        return Some(ts);
+    }
+    if let Some(ts) = find_jsonld_published(html) {
+        return Some(ts);
+    }
+    find_time_datetime(html)
+}
+
+fn find_meta_published(html: &str) -> Option<i64> {
+    let lower = html.to_ascii_lowercase();
+    let mut search = 0;
+    while let Some(rel) = lower[search..].find("<meta") {
+        let start = search + rel;
+        let end = match html[start..].find('>') {
+            Some(e) => start + e,
+            None => break,
+        };
+        let attrs = parse_attrs(&html[start..end]);
+        let key = attrs
+            .iter()
+            .find(|(k, _)| matches!(k.as_str(), "property" | "name" | "itemprop"))
+            .map(|(_, v)| v.trim().to_ascii_lowercase());
+        if let Some(k) = key {
+            if k == "article:published_time"
+                || k == "datepublished"
+                || k == "og:published_time"
+            {
+                if let Some((_, v)) = attrs.iter().find(|(k, _)| k == "content") {
+                    if let Some(ts) = parse_published_date(v) {
+                        return Some(ts);
+                    }
+                }
+            }
+        }
+        search = end + 1;
+    }
+    None
+}
+
+fn find_jsonld_published(html: &str) -> Option<i64> {
+    let lower = html.to_ascii_lowercase();
+    let needle = "\"datepublished\"";
+    let mut search = 0;
+    while let Some(rel) = lower[search..].find(needle) {
+        let key_end = search + rel + needle.len();
+        let rest = &html[key_end..];
+        if let Some(colon) = rest.find(':') {
+            if colon <= 32 {
+                let after = rest[colon + 1..].trim_start();
+                if let Some(quoted) = after.strip_prefix('"') {
+                    let mut raw = String::new();
+                    let mut escaped = false;
+                    for ch in quoted.chars() {
+                        if escaped {
+                            raw.push(ch);
+                            escaped = false;
+                        } else if ch == '\\' {
+                            escaped = true;
+                        } else if ch == '"' {
+                            break;
+                        } else {
+                            raw.push(ch);
+                        }
+                    }
+                    if let Some(ts) = parse_published_date(&raw) {
+                        return Some(ts);
+                    }
+                }
+            }
+        }
+        search = key_end;
+    }
+    None
+}
+
+fn find_time_datetime(html: &str) -> Option<i64> {
+    let lower = html.to_ascii_lowercase();
+    let mut search = 0;
+    while let Some(rel) = lower[search..].find("<time") {
+        let start = search + rel;
+        let end = match html[start..].find('>') {
+            Some(e) => start + e,
+            None => break,
+        };
+        let attrs = parse_attrs(&html[start..end]);
+        if let Some((_, v)) = attrs.iter().find(|(k, _)| k == "datetime") {
+            if let Some(ts) = parse_published_date(v) {
+                return Some(ts);
+            }
+        }
+        search = end + 1;
+    }
+    None
+}
+
+/// Parse ISO 8601 / RFC 3339 / RFC 2822 dates and plain `YYYY-MM-DD` dates.
+pub fn parse_published_date(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Some(dt.timestamp());
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(s) {
+        return Some(dt.timestamp());
+    }
+    for fmt in ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"] {
+        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
+            return Some(dt.and_utc().timestamp());
+        }
+    }
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return d
+            .and_hms_opt(0, 0, 0)
+            .map(|dt| dt.and_utc().timestamp());
     }
     None
 }
@@ -474,9 +648,44 @@ mod tests {
     }
 
     #[test]
-    fn missing_timestamp_falls_back_to_now_and_future_is_clamped() {
-        assert_eq!(resolve_timestamp(None, 10_000), 10_000);
-        assert_eq!(resolve_timestamp(Some(9_000), 10_000), 9_000);
-        assert_eq!(resolve_timestamp(Some(20_000), 10_000), 13_600);
+    fn missing_timestamp_is_not_treated_as_now_and_future_is_clamped() {
+        assert_eq!(resolve_timestamp(None, 10_000), None);
+        assert_eq!(resolve_timestamp(Some(9_000), 10_000), Some(9_000));
+        assert_eq!(resolve_timestamp(Some(20_000), 10_000), Some(13_600));
+    }
+
+    #[test]
+    fn gdelt_url_gets_a_seven_day_timespan() {
+        let url = prepare_feed_url(
+            "https://api.gdeltproject.org/api/v2/doc/doc?query=Algeria&mode=artlist&format=rss",
+        );
+        assert!(url.contains("timespan=7d"));
+        assert!(url.contains("query=Algeria"));
+        // Existing timespan is kept.
+        let custom = prepare_feed_url(
+            "https://api.gdeltproject.org/api/v2/doc/doc?query=Algeria&timespan=3d&format=rss",
+        );
+        assert!(custom.contains("timespan=3d"));
+        assert!(!custom.contains("timespan=7d"));
+        // Normal RSS feeds are unchanged.
+        let rss = "https://feeds.bbci.co.uk/news/world/rss.xml";
+        assert_eq!(prepare_feed_url(rss), rss);
+    }
+
+    #[test]
+    fn extracts_page_publication_dates() {
+        let meta = r#"<html><head><meta property="article:published_time" content="2014-06-04T12:30:00+00:00"></head></html>"#;
+        assert_eq!(extract_published_at(meta), Some(1_401_885_000));
+        let jsonld = r#"<html><script type="application/ld+json">{"@type":"NewsArticle","datePublished": "2014-06-04T12:30:00Z"}</script></html>"#;
+        assert_eq!(extract_published_at(jsonld), Some(1_401_885_000));
+        let time = r#"<html><body><time datetime="2014-06-04">June 4, 2014</time></body></html>"#;
+        let expected = chrono::NaiveDate::from_ymd_opt(2014, 6, 4)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        assert_eq!(extract_published_at(time), Some(expected));
+        assert_eq!(extract_published_at("<html><body>No date</body></html>"), None);
     }
 }
