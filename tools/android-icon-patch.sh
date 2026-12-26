@@ -123,7 +123,8 @@ PY
 # Set a unique APK version so the installed build is easy to identify.
 # CI sets GITHUB_RUN_NUMBER and GITHUB_SHA.
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-gradle_file="$(dirname "$app_main")/build.gradle.kts"
+# app_main is <android-root>/app/src/main, so the app Gradle file is two levels up.
+gradle_file="$app_main/../../build.gradle.kts"
 if [ ! -f "$gradle_file" ]; then
   echo "ERROR: Gradle build file not found: $gradle_file" >&2
   exit 1
