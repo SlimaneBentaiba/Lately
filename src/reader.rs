@@ -152,6 +152,11 @@ pub fn fetch_and_store(id: i64) -> Result<(Vec<String>, Option<String>), String>
     let bytes = feeds::download_bytes(&client, &full.url, feeds::MAX_PAGE_BYTES)
         .ok_or_else(|| "Could not load the page.".to_string())?;
     let html = String::from_utf8_lossy(&bytes).to_string();
+    // A real page date is authoritative: update the stored date so an old
+    // story is hidden from Home and New counts.
+    if let Some(ts) = feeds::extract_published_at(&html) {
+        let _ = db::with_conn(|c| db::set_published_verified(c, id, ts));
+    }
     let mut readability =
         dom_smoothie::Readability::new(html, Some(full.url.as_str()), None).map_err(|e| e.to_string())?;
     let article = readability.parse().map_err(|e| e.to_string())?;

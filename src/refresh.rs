@@ -287,20 +287,51 @@ fn to_card(
 /// quality gate (natural width >= `images::MIN_WIDTH`). Small thumbnails are
 /// rejected, so the hero frame is never stretched.
 pub fn ensure_image(id: i64, page_url: &str) {
-    let Ok(Some((_, hint))) = db::with_conn(|c| db::image_job(c, id)) else {
+    let Ok(Some((_, hint, needs_image, _))) = db::with_conn(|c| db::page_job(c, id)) else {
         return;
     };
+    if !needs_image {
+        return;
+    }
     let images_dir = platform::image_cache_dir();
     let _ = std::fs::create_dir_all(&images_dir);
     let Ok(client) = feeds::build_client() else {
         return;
     };
-    process_image(&client, &images_dir, id, page_url, hint.as_deref());
+    process_page(&client, &images_dir, id, page_url, hint.as_deref(), true);
 }
 
-fn process_image(client: &Client, images_dir: &Path, id: i64, page_url: &str, hint: Option<&str>) {
+/// Fetch the article page once for its real publication date and, when
+/// allowed, for its image. An old page date updates `published_at` so the
+/// story drops out of Home and New counts.
+fn process_page(
+    client: &Client,
+    images_dir: &Path,
+    id: i64,
+    page_url: &str,
+    hint: Option<&str>,
+    allow_image: bool,
+) {
+    let meta = feeds::fetch_page_meta(client, page_url);
+    if let Some(m) = &meta {
+        match m.published_at {
+            Some(ts) => {
+                let _ = db::with_conn(|c| db::set_published_verified(c, id, ts));
+            }
+            None => {
+                let _ = db::with_conn(|c| db::set_date_checked(c, id));
+            }
+        }
+    }
+    if !allow_image {
+        return;
+    }
+    let Some(meta) = meta else {
+        let _ = db::with_conn(|c| db::set_image_tried(c, id));
+        return;
+    };
     let mut candidates: Vec<String> = Vec::new();
-    if let Some(og) = feeds::fetch_og_image(client, page_url) {
+    if let Some(og) = meta.image_url {
         candidates.push(og);
     }
     if let Some(h) = hint {
@@ -471,6 +502,7 @@ pub fn run() -> HomeData {
     let mut ok_sources = 0usize;
     let mut failed_sources = 0usize;
     let write_start = Instant::now();
+    let min_published = now - feeds::RETENTION_SECONDS;
     let _ = db::with_conn(|c| db::meta_set(c, "last_fetch_attempt", &now.to_string()));
     for (src, res) in &results {
         match res {
@@ -480,6 +512,11 @@ pub fn run() -> HomeData {
                 let _ = db::with_conn(|c| {
                     db::source_status_set(c, src.id, true, "", now)?;
                     for e in entries {
+                        // Strict 7-day window. Undated entries are stored as
+                        // unverified and stay hidden from Home/New.
+                        if !e.date_unverified && e.published_at < min_published {
+                            continue;
+                        }
                         let a = NewArticle {
                             url: e.url.clone(),
                             canonical_url: canonical_url(&e.url),
@@ -491,6 +528,7 @@ pub fn run() -> HomeData {
                             section_id: src.section_id,
                             published_at: e.published_at,
                             image_url: e.image_url.clone(),
+                            date_unverified: e.date_unverified,
                         };
                         let _ = db::insert_article(c, &a);
                     }
@@ -529,7 +567,6 @@ pub fn run() -> HomeData {
     ));
     scoring::spawn_ai_refine();
 
-    let min_published = now - 7 * 86400;
     let section_ids: Vec<i64> = sections.iter().map(|(id, _)| *id).collect();
 
     let mut items = db::with_conn(|c| db::unread_articles(c, min_published)).unwrap_or_default();
@@ -553,15 +590,18 @@ pub fn run() -> HomeData {
         let _ = db::with_conn(|c| db::meta_set(c, "image_pipeline", "3"));
     }
 
-    // Download images for the top stories that have none yet, limited to keep
-    // refresh fast.
-    let mut jobs: Vec<(i64, String, Option<String>)> = Vec::new();
-    for a in ranked.iter().take(platform::IMAGE_DOWNLOADS) {
-        if a.image_path.is_some() {
-            continue;
-        }
-        if let Ok(Some((url, hint))) = db::with_conn(|c| db::image_job(c, a.id)) {
-            jobs.push((a.id, url, hint));
+    // Check page dates for the top stories, and download images for those
+    // that have none yet. Each page is fetched once per job.
+    let mut jobs: Vec<(i64, String, Option<String>, bool)> = Vec::new();
+    for (idx, a) in ranked.iter().take(10).enumerate() {
+        if let Ok(Some((url, hint, needs_image, needs_date))) =
+            db::with_conn(|c| db::page_job(c, a.id))
+        {
+            let allow_image = needs_image && idx < platform::IMAGE_DOWNLOADS;
+            if !needs_date && !allow_image {
+                continue;
+            }
+            jobs.push((a.id, url, hint, allow_image));
         }
     }
     if !jobs.is_empty() {
@@ -571,8 +611,15 @@ pub fn run() -> HomeData {
                 let client = client.clone();
                 let images_dir = images_dir.clone();
                 s.spawn(move || {
-                    for (id, url, hint) in group {
-                        process_image(&client, &images_dir, *id, url, hint.as_deref());
+                    for (id, url, hint, allow_image) in group {
+                        process_page(
+                            &client,
+                            &images_dir,
+                            *id,
+                            url,
+                            hint.as_deref(),
+                            *allow_image,
+                        );
                     }
                 });
             }
@@ -839,6 +886,7 @@ mod tests {
             section_id: 2,
             published_at: 1000,
             image_url: None,
+            date_unverified: false,
         };
         let id1 = db::insert_article(&conn, &base).unwrap();
         let dup = NewArticle {
@@ -848,5 +896,71 @@ mod tests {
         };
         let id2 = db::insert_article(&conn, &dup).unwrap();
         assert_eq!(id1, id2);
+    }
+
+    #[test]
+    fn old_2014_article_with_missing_or_misleading_seendate_is_not_home_new() {
+        let conn = db::memory_conn();
+        let now = db::now();
+        let min_published = now - feeds::RETENTION_SECONDS;
+        let url = "https://respiratory-therapy.com/disorders-diseases/infectious-diseases/coronavirus/algeria-confirms-first-mers-cases/";
+
+        // Missing/unparseable seendate: stored unverified at `now`, hidden.
+        let missing_date = NewArticle {
+            url: url.to_string(),
+            canonical_url: canonical_url(url),
+            dedupe_key: dedupe_key("Algeria confirms first MERS cases", url),
+            title: "Algeria confirms first MERS cases".to_string(),
+            excerpt: String::new(),
+            source_id: 1,
+            source_name: "Feed".to_string(),
+            section_id: 1,
+            published_at: now,
+            image_url: None,
+            date_unverified: true,
+        };
+        db::insert_article(&conn, &missing_date).unwrap();
+
+        // Misleading seendate claims now, but the page exposes 2014-06-04.
+        let misleading_url = "https://respiratory-therapy.com/other-old-story/";
+        let misleading = NewArticle {
+            url: misleading_url.to_string(),
+            canonical_url: canonical_url(misleading_url),
+            dedupe_key: dedupe_key("Another old story", misleading_url),
+            title: "Another old story".to_string(),
+            excerpt: String::new(),
+            source_id: 1,
+            source_name: "Feed".to_string(),
+            section_id: 1,
+            published_at: now,
+            image_url: None,
+            date_unverified: false,
+        };
+        let old_id = db::insert_article(&conn, &misleading).unwrap();
+        let real_2014 = feeds::parse_published_date("2014-06-04T12:30:00+00:00").unwrap();
+        db::set_published_verified(&conn, old_id, real_2014).unwrap();
+
+        // A genuinely fresh story still shows.
+        let fresh = NewArticle {
+            url: "https://site.test/fresh-story/".to_string(),
+            canonical_url: "https://site.test/fresh-story/".to_string(),
+            dedupe_key: "fresh verified story".to_string(),
+            title: "Fresh verified story".to_string(),
+            excerpt: String::new(),
+            source_id: 1,
+            source_name: "Feed".to_string(),
+            section_id: 1,
+            published_at: now - 3600,
+            image_url: None,
+            date_unverified: false,
+        };
+        db::insert_article(&conn, &fresh).unwrap();
+
+        let home = db::unread_articles(&conn, min_published).unwrap();
+        let titles: Vec<&str> = home.iter().map(|a| a.title.as_str()).collect();
+        assert!(!titles.contains(&"Algeria confirms first MERS cases"));
+        assert!(!titles.contains(&"Another old story"));
+        assert!(titles.contains(&"Fresh verified story"));
+        assert_eq!(db::count_new(&conn, now - 86400).unwrap(), 1);
     }
 }

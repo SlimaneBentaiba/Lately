@@ -73,7 +73,9 @@ CREATE TABLE IF NOT EXISTS articles (
     image_tried INTEGER NOT NULL DEFAULT 0,
     score REAL NOT NULL DEFAULT 0,
     read INTEGER NOT NULL DEFAULT 0,
-    saved INTEGER NOT NULL DEFAULT 0
+    saved INTEGER NOT NULL DEFAULT 0,
+    date_unverified INTEGER NOT NULL DEFAULT 0,
+    date_checked INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_articles_published ON articles(published_at);
 CREATE INDEX IF NOT EXISTS idx_articles_url ON articles(url);
@@ -129,6 +131,14 @@ fn apply_migrations(conn: &Connection) -> Result<(), String> {
     );
     let _ = conn.execute(
         "ALTER TABLE articles ADD COLUMN canonical_url TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE articles ADD COLUMN date_unverified INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE articles ADD COLUMN date_checked INTEGER NOT NULL DEFAULT 0",
         [],
     );
     let _ = conn.execute(
@@ -337,6 +347,9 @@ pub struct NewArticle {
     pub section_id: i64,
     pub published_at: i64,
     pub image_url: Option<String>,
+    /// True when the feed date is missing. The article stays hidden from
+    /// Home and New counts until a page date verifies it.
+    pub date_unverified: bool,
 }
 
 fn find_id(conn: &Connection, column: &str, value: &str) -> Result<Option<i64>, String> {
@@ -381,11 +394,17 @@ pub fn insert_article(conn: &Connection, a: &NewArticle) -> Result<i64, String> 
                 params![a.excerpt, id],
             );
         }
+        if !a.date_unverified {
+            let _ = conn.execute(
+                "UPDATE articles SET published_at = ?1, date_unverified = 0 WHERE id = ?2 AND date_unverified = 1",
+                params![a.published_at, id],
+            );
+        }
         return Ok(id);
     }
     conn.execute(
-        "INSERT INTO articles (url, canonical_url, dedupe_key, title, excerpt, source_name, section_id, published_at, fetched_at, image_url)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        "INSERT INTO articles (url, canonical_url, dedupe_key, title, excerpt, source_name, section_id, published_at, fetched_at, image_url, date_unverified)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             a.url,
             a.canonical_url,
@@ -396,7 +415,8 @@ pub fn insert_article(conn: &Connection, a: &NewArticle) -> Result<i64, String> 
             a.section_id,
             a.published_at,
             now(),
-            a.image_url
+            a.image_url,
+            if a.date_unverified { 1i64 } else { 0i64 }
         ],
     )
     .map_err(es)?;
@@ -467,7 +487,7 @@ pub fn unread_articles(conn: &Connection, min_published: i64) -> Result<Vec<Arti
             "SELECT a.id, a.title, a.excerpt, a.source_name, a.section_id, a.published_at, a.image_path, a.score,
                     (SELECT COUNT(*) FROM article_sources x WHERE x.article_id = a.id)
              FROM articles a
-             WHERE a.read = 0 AND a.published_at >= ?1
+             WHERE a.read = 0 AND a.date_unverified = 0 AND a.published_at >= ?1
              ORDER BY a.published_at DESC",
         )
         .map_err(es)?;
@@ -496,7 +516,7 @@ pub fn unread_articles(conn: &Connection, min_published: i64) -> Result<Vec<Arti
 
 pub fn count_new(conn: &Connection, since: i64) -> Result<i64, String> {
     let mut stmt = conn
-        .prepare("SELECT COUNT(*) FROM articles WHERE published_at > ?1")
+        .prepare("SELECT COUNT(*) FROM articles WHERE published_at > ?1 AND date_unverified = 0")
         .map_err(es)?;
     let mut rows = stmt.query(params![since]).map_err(es)?;
     match rows.next().map_err(es)? {
@@ -511,7 +531,7 @@ pub fn unread_counts(conn: &Connection, min_published: i64) -> Result<Vec<(i64, 
             "SELECT s.id, s.name, COUNT(a.id)
              FROM sections s
              LEFT JOIN articles a
-               ON a.section_id = s.id AND a.read = 0 AND a.published_at >= ?1
+               ON a.section_id = s.id AND a.read = 0 AND a.date_unverified = 0 AND a.published_at >= ?1
              GROUP BY s.id
              ORDER BY s.position, s.id",
         )
@@ -543,7 +563,7 @@ pub fn section_articles(
             "SELECT a.id, a.title, a.excerpt, a.source_name, a.section_id, a.published_at, a.image_path, a.score,
                     (SELECT COUNT(*) FROM article_sources x WHERE x.article_id = a.id)
              FROM articles a
-             WHERE a.read = 0 AND a.published_at >= ?1 AND a.section_id = ?2
+             WHERE a.read = 0 AND a.date_unverified = 0 AND a.published_at >= ?1 AND a.section_id = ?2
              ORDER BY a.published_at DESC",
         )
         .map_err(es)?;
@@ -584,7 +604,7 @@ pub fn related_articles(
             "SELECT a.id, a.title, a.excerpt, a.source_name, a.section_id, a.published_at, a.image_path, a.score,
                     (SELECT COUNT(*) FROM article_sources x WHERE x.article_id = a.id), s.name
              FROM articles a JOIN sections s ON s.id = a.section_id
-             WHERE a.id != ?1 AND a.published_at >= ?2
+             WHERE a.id != ?1 AND a.date_unverified = 0 AND a.published_at >= ?2
              ORDER BY CASE WHEN a.section_id = ?3 THEN 0 ELSE 1 END, a.score DESC, a.published_at DESC
              LIMIT ?4",
         )
@@ -707,16 +727,55 @@ pub fn save_content(
     Ok(())
 }
 
-/// (article url, image url from the feed) when the article still needs an image.
-pub fn image_job(conn: &Connection, id: i64) -> Result<Option<(String, Option<String>)>, String> {
+/// (url, feed image hint, needs_image, needs_date_check) for a page job.
+/// A job runs when the article still needs an image or its page date was
+/// never checked.
+pub fn page_job(
+    conn: &Connection,
+    id: i64,
+) -> Result<Option<(String, Option<String>, bool, bool)>, String> {
     let mut stmt = conn
-        .prepare("SELECT url, image_url FROM articles WHERE id = ?1 AND image_path IS NULL AND image_tried = 0")
+        .prepare(
+            "SELECT url, image_url,
+                    CASE WHEN image_path IS NULL AND image_tried = 0 THEN 1 ELSE 0 END,
+                    CASE WHEN date_checked = 0 THEN 1 ELSE 0 END
+             FROM articles WHERE id = ?1",
+        )
         .map_err(es)?;
     let mut rows = stmt.query(params![id]).map_err(es)?;
     match rows.next().map_err(es)? {
-        Some(row) => Ok(Some((row.get(0).map_err(es)?, row.get(1).map_err(es)?))),
+        Some(row) => {
+            let url: String = row.get(0).map_err(es)?;
+            let hint: Option<String> = row.get(1).map_err(es)?;
+            let needs_image = row.get::<_, i64>(2).map_err(es)? != 0;
+            let needs_date = row.get::<_, i64>(3).map_err(es)? != 0;
+            if !needs_image && !needs_date {
+                return Ok(None);
+            }
+            Ok(Some((url, hint, needs_image, needs_date)))
+        }
         None => Ok(None),
     }
+}
+
+/// Store a real page publication date. This always marks the article as
+/// verified and checked, so an old date hides it from Home and New.
+pub fn set_published_verified(conn: &Connection, id: i64, published_at: i64) -> Result<(), String> {
+    conn.execute(
+        "UPDATE articles SET published_at = ?1, date_unverified = 0, date_checked = 1 WHERE id = ?2",
+        params![published_at, id],
+    )
+    .map_err(es)?;
+    Ok(())
+}
+
+pub fn set_date_checked(conn: &Connection, id: i64) -> Result<(), String> {
+    conn.execute(
+        "UPDATE articles SET date_checked = 1 WHERE id = ?1",
+        params![id],
+    )
+    .map_err(es)?;
+    Ok(())
 }
 
 pub fn set_image(conn: &Connection, id: i64, filename: &str) -> Result<(), String> {
@@ -832,7 +891,7 @@ pub fn pending_score_articles(
         .prepare(
             "SELECT a.id, a.title, a.excerpt, s.name
              FROM articles a JOIN sections s ON s.id = a.section_id
-             WHERE a.read = 0 AND a.published_at >= ?1 AND a.score_source = ''
+             WHERE a.read = 0 AND a.date_unverified = 0 AND a.published_at >= ?1 AND a.score_source = ''
              ORDER BY a.published_at DESC
              LIMIT ?2",
         )
@@ -864,7 +923,7 @@ pub fn ai_score_candidates(
         .prepare(
             "SELECT a.id, a.title, a.excerpt, s.name
              FROM articles a JOIN sections s ON s.id = a.section_id
-             WHERE a.read = 0 AND a.published_at >= ?1 AND a.score_source != 'ai'
+             WHERE a.read = 0 AND a.date_unverified = 0 AND a.published_at >= ?1 AND a.score_source != 'ai'
              ORDER BY a.published_at DESC
              LIMIT ?2",
         )
@@ -915,7 +974,7 @@ pub fn new_articles_since(
     let mut stmt = conn
         .prepare(
             "SELECT title, excerpt FROM articles
-             WHERE published_at > ?1 AND read = 0 AND saved = 0
+             WHERE date_unverified = 0 AND published_at > ?1 AND read = 0 AND saved = 0
                AND (?2 IS NULL OR section_id = ?2)
              ORDER BY published_at DESC
              LIMIT ?3",
