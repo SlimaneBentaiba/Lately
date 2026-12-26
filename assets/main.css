@@ -76,6 +76,8 @@ body {
     padding: 0;
     background: var(--paper-bg);
     overscroll-behavior: none;
+    /* Allow vertical scrolling only: no pinch zoom, text selection stays on. */
+    touch-action: pan-y;
 }
 
 /* Keep the system background (behind keyboard and overscroll) in the theme. */
@@ -96,6 +98,7 @@ html:has(.app[data-theme="night"]) body {
     padding-bottom: max(var(--sp-32), env(safe-area-inset-bottom));
     padding-left: max(var(--page-margin), env(safe-area-inset-left));
     -webkit-text-size-adjust: 100%;
+    touch-action: pan-y;
     color-scheme: light;
     transition: background-color 150ms ease, color 150ms ease;
 }
@@ -689,6 +692,67 @@ html:has(.app[data-theme="night"]) body {
     font-size: var(--fs-kicker);
     line-height: var(--lh-kicker);
     color: var(--text-secondary);
+}
+
+/* ---------- Selection translation bubble ---------- */
+
+.sel-bubble {
+    position: fixed;
+    z-index: 30;
+    padding: 8px 16px;
+    border-radius: 14px;
+    background: var(--text);
+    color: var(--bg);
+    font-family: var(--font-text);
+    font-size: var(--fs-deck);
+    line-height: var(--lh-deck);
+    text-align: center;
+    pointer-events: none;
+    white-space: normal;
+    word-wrap: break-word;
+}
+
+.app[data-theme="night"] .sel-bubble {
+    background: #262626;
+    color: #F2EFE7;
+}
+
+.sel-bubble[dir="rtl"] {
+    text-align: right;
+}
+
+.sel-bubble.sel-error {
+    font-size: var(--fs-meta);
+    line-height: var(--lh-meta);
+}
+
+.sel-bubble::after {
+    content: "";
+    position: absolute;
+    left: var(--arrow-x, 24px);
+    margin-left: -8px;
+    width: 0;
+    height: 0;
+    border-left: 8px solid transparent;
+    border-right: 8px solid transparent;
+}
+
+.sel-bubble.sel-above::after {
+    top: 100%;
+    border-top: 10px solid var(--text);
+}
+
+.app[data-theme="night"] .sel-bubble.sel-above::after {
+    border-top-color: #262626;
+}
+
+.sel-bubble.sel-below::after {
+    bottom: 100%;
+    border-bottom: 10px solid var(--text);
+}
+
+.app[data-theme="night"] .sel-bubble.sel-below::after {
+    border-bottom-color: #262626;
 }
 
 /* ---------- RTL text ---------- */

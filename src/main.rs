@@ -7,6 +7,7 @@ mod platform;
 mod reader;
 mod refresh;
 mod scoring;
+mod selection;
 mod settings;
 mod settings_ui;
 mod shell;
@@ -85,6 +86,27 @@ struct TranslateUi {
     map: HashMap<String, String>,
     /// Incremented on every reset/navigation so a late response is ignored.
     generation: u64,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+enum SelBubbleContent {
+    Loading,
+    Done(String),
+    Error(String),
+}
+
+#[derive(Clone, PartialEq, Debug)]
+struct SelBubble {
+    text: String,
+    placement: selection::BubblePlacement,
+    content: SelBubbleContent,
+}
+
+#[derive(Clone, PartialEq, Debug, Default)]
+struct SelectionUi {
+    /// Incremented on every new selection or dismissal so late replies are ignored.
+    generation: u64,
+    bubble: Option<SelBubble>,
 }
 
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -735,6 +757,348 @@ fn block_text(key: &str, english: &str, tr: &TranslateUi) -> (String, &'static s
     translate::render_block(tr.active, &tr.map, key, english)
 }
 
+// ---------- Selection translation ----------
+
+/// Minimal page interop: read the text selection and its rect, detect a
+/// double-tap word on touch screens, and report dismissal triggers. All AI
+/// requests, caching and state stay in Rust.
+const SELECTION_JS: &str = r#"
+(function () {
+  var hasBubble = false;
+  var selTimer = null;
+  var dismissTimer = null;
+  var armScrollY = 0;
+  var lastTapTime = 0;
+  var lastTapX = 0;
+  var lastTapY = 0;
+  var touchStartX = 0;
+  var touchStartY = 0;
+  var touchMoved = false;
+  var DOUBLE_TAP_MS = 380;
+  var WORD_CHAR = /[A-Za-z0-9\u00C0-\u02AF\u0600-\u06FF'\u2019-]/;
+
+  function textElement(node) {
+    if (!node) return null;
+    if (node.nodeType === 3) return node.parentElement;
+    return node;
+  }
+
+  function insideText(el) {
+    if (!el || !el.closest) return false;
+    if (el.closest('input, textarea, select, button, .settings, .tr-wrap, .sel-bubble')) return false;
+    return !!(el.closest('[data-tblock]') || el.closest('.reader-body') ||
+      el.closest('.front-main') || el.closest('.section-list') || el.closest('.brief-box'));
+  }
+
+  function sendDismiss() {
+    if (!hasBubble) return;
+    hasBubble = false;
+    dioxus.send({ type: 'dismiss' });
+  }
+
+  function sendSelection() {
+    var sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return false;
+    var text = sel.toString().replace(/\s+/g, ' ').trim();
+    if (!text) return false;
+    var el = textElement(sel.anchorNode);
+    if (!insideText(el)) return false;
+    var r = sel.getRangeAt(0).getBoundingClientRect();
+    if (!r || (r.width <= 0 && r.height <= 0)) return false;
+    hasBubble = true;
+    armScrollY = window.scrollY;
+    dioxus.send({
+      type: 'select',
+      text: text,
+      left: r.left, top: r.top, right: r.right, bottom: r.bottom,
+      vw: window.innerWidth, vh: window.innerHeight
+    });
+    return true;
+  }
+
+  function scheduleSelection(delay) {
+    if (selTimer) clearTimeout(selTimer);
+    selTimer = setTimeout(function () {
+      selTimer = null;
+      sendSelection();
+    }, delay);
+  }
+
+  document.addEventListener('selectionchange', function () {
+    var sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.toString().trim()) {
+      if (dismissTimer) clearTimeout(dismissTimer);
+      dismissTimer = setTimeout(function () {
+        dismissTimer = null;
+        var now = window.getSelection();
+        if (!now || now.isCollapsed || !now.toString().trim()) sendDismiss();
+      }, 220);
+      return;
+    }
+    var el = textElement(sel.anchorNode);
+    if (!insideText(el)) return;
+    scheduleSelection(260);
+  });
+
+  document.addEventListener('mouseup', function (e) {
+    if (e.button !== 0) return;
+    var sel = window.getSelection();
+    if (sel && !sel.isCollapsed && sel.toString().trim()) {
+      scheduleSelection(180);
+    }
+  });
+
+  // A click made while text is selected must not open a story card.
+  document.addEventListener('click', function (e) {
+    var sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.toString().trim()) return;
+    var el = textElement(e.target);
+    if (insideText(el)) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
+
+  function selectWordAt(x, y) {
+    var range = null;
+    try {
+      if (document.caretRangeFromPoint) {
+        range = document.caretRangeFromPoint(x, y);
+      } else if (document.caretPositionFromPoint) {
+        var pos = document.caretPositionFromPoint(x, y);
+        if (pos) {
+          range = document.createRange();
+          range.setStart(pos.offsetNode, pos.offset);
+          range.collapse(true);
+        }
+      }
+    } catch (err) { range = null; }
+    if (!range || !range.startContainer || range.startContainer.nodeType !== 3) return false;
+    var node = range.startContainer;
+    if (!insideText(node.parentElement)) return false;
+    var s = node.nodeValue || '';
+    var i = range.startOffset;
+    if (i > s.length) i = s.length;
+    if (i === s.length && i > 0) i--;
+    if (!WORD_CHAR.test(s.charAt(i))) return false;
+    var a = i;
+    var b = i;
+    while (a > 0 && WORD_CHAR.test(s.charAt(a - 1))) a--;
+    while (b < s.length && WORD_CHAR.test(s.charAt(b))) b++;
+    if (b <= a) return false;
+    var r = document.createRange();
+    r.setStart(node, a);
+    r.setEnd(node, b);
+    var sel = window.getSelection();
+    if (!sel) return false;
+    sel.removeAllRanges();
+    sel.addRange(r);
+    return true;
+  }
+
+  document.addEventListener('touchstart', function (e) {
+    if (e.touches.length === 1) {
+      touchStartX = e.touches[0].clientX;
+      touchStartY = e.touches[0].clientY;
+      touchMoved = false;
+      var sel = window.getSelection();
+      var hasSel = sel && !sel.isCollapsed && sel.toString().trim();
+      if (hasBubble && !hasSel) sendDismiss();
+    } else if (e.touches.length > 1) {
+      // A pinch gesture must not trigger word selection.
+      lastTapTime = 0;
+      touchMoved = true;
+      var cur = window.getSelection();
+      if (cur && cur.removeAllRanges) cur.removeAllRanges();
+      sendDismiss();
+    }
+  }, { passive: true });
+
+  document.addEventListener('touchmove', function (e) {
+    if (e.touches.length === 1) {
+      var dx = e.touches[0].clientX - touchStartX;
+      var dy = e.touches[0].clientY - touchStartY;
+      if (dx * dx + dy * dy > 144) touchMoved = true;
+    } else {
+      touchMoved = true;
+    }
+    if (hasBubble) {
+      var sel = window.getSelection();
+      if (!sel || sel.isCollapsed || !sel.toString().trim()) sendDismiss();
+    }
+  }, { passive: true });
+
+  document.addEventListener('touchend', function (e) {
+    if (e.changedTouches.length !== 1 || e.touches.length > 0) return;
+    if (touchMoved) { lastTapTime = 0; return; }
+    var t = e.changedTouches[0];
+    var now = Date.now();
+    var dx = t.clientX - lastTapX;
+    var dy = t.clientY - lastTapY;
+    if (lastTapTime && now - lastTapTime < DOUBLE_TAP_MS && dx * dx + dy * dy < 576) {
+      lastTapTime = 0;
+      var el = textElement(e.target);
+      if (insideText(el) && selectWordAt(t.clientX, t.clientY)) {
+        scheduleSelection(20);
+      }
+    } else {
+      lastTapTime = now;
+      lastTapX = t.clientX;
+      lastTapY = t.clientY;
+    }
+  }, { passive: true });
+
+  document.addEventListener('mousedown', function (e) {
+    if (e.button !== 0 || !hasBubble) return;
+    var el = textElement(e.target);
+    if (!insideText(el)) sendDismiss();
+  });
+
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' && hasBubble) sendDismiss();
+  });
+
+  window.addEventListener('scroll', function () {
+    if (hasBubble && Math.abs(window.scrollY - armScrollY) > 24) {
+      sendDismiss();
+    }
+  }, { passive: true });
+})();
+await new Promise(function () {});
+"#;
+
+fn dismiss_selection(mut ui: Signal<SelectionUi, SyncStorage>) {
+    let mut u = ui.write();
+    if u.bubble.is_none() {
+        return;
+    }
+    u.generation = u.generation.wrapping_add(1);
+    u.bubble = None;
+}
+
+fn handle_selection(
+    text: String,
+    rect: selection::SelectionRect,
+    mut ui: Signal<SelectionUi, SyncStorage>,
+) {
+    let normalized = selection::normalize_selection(&text);
+    let capped = selection::truncate_selection(&normalized, selection::MAX_SELECTION_CHARS);
+    if capped.is_empty() {
+        return;
+    }
+    {
+        let u = ui.read();
+        if let Some(b) = &u.bubble {
+            if b.text == capped && !matches!(b.content, SelBubbleContent::Error(_)) {
+                return;
+            }
+        }
+    }
+    let placement = selection::bubble_placement(&rect, capped.chars().count());
+    let cached = selection::cached_translation(&capped);
+    let is_cached = cached.is_some();
+    let generation = {
+        let mut u = ui.write();
+        u.generation = u.generation.wrapping_add(1);
+        let content = match cached {
+            Some(t) => SelBubbleContent::Done(t),
+            None => SelBubbleContent::Loading,
+        };
+        u.bubble = Some(SelBubble {
+            text: capped.clone(),
+            placement,
+            content,
+        });
+        u.generation
+    };
+    if is_cached {
+        return;
+    }
+    std::thread::spawn(move || {
+        let res = selection::translate_selection(&capped);
+        let mut u = ui.write();
+        if !selection::selection_result_is_current(u.generation, generation) {
+            return;
+        }
+        let Some(b) = u.bubble.as_mut() else {
+            return;
+        };
+        if b.text != capped {
+            return;
+        }
+        b.content = match res {
+            Ok(t) => SelBubbleContent::Done(t),
+            Err(e) => SelBubbleContent::Error(e),
+        };
+    });
+}
+
+/// Listen for selection and dismissal messages from the page script.
+fn install_selection_bridge(ui: Signal<SelectionUi, SyncStorage>) {
+    spawn(async move {
+        let mut eval = document::eval(SELECTION_JS);
+        while let Ok(msg) = eval.recv::<serde_json::Value>().await {
+            let kind = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            match kind {
+                "select" => {
+                    let text = msg
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let num = |k: &str| msg.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let rect = selection::SelectionRect {
+                        left: num("left"),
+                        top: num("top"),
+                        right: num("right"),
+                        bottom: num("bottom"),
+                        vw: num("vw"),
+                        vh: num("vh"),
+                    };
+                    handle_selection(text, rect, ui);
+                }
+                "dismiss" => dismiss_selection(ui),
+                _ => {}
+            }
+        }
+    });
+}
+
+fn selection_bubble(b: SelBubble) -> Element {
+    let p = b.placement;
+    let class = match p.side {
+        selection::BubbleSide::Above => "sel-bubble sel-above",
+        selection::BubbleSide::Below => "sel-bubble sel-below",
+    };
+    let style = match p.side {
+        selection::BubbleSide::Above => format!(
+            "left:{}px;bottom:{}px;max-width:{}px;--arrow-x:{}px;",
+            p.left, p.edge, p.max_width, p.arrow_x
+        ),
+        selection::BubbleSide::Below => format!(
+            "left:{}px;top:{}px;max-width:{}px;--arrow-x:{}px;",
+            p.left, p.edge, p.max_width, p.arrow_x
+        ),
+    };
+    match b.content {
+        SelBubbleContent::Loading => rsx! {
+            div { class: "{class}", style: "{style}", role: "status", "..." }
+        },
+        SelBubbleContent::Error(e) => rsx! {
+            div { class: "{class} sel-error", style: "{style}", role: "status", "{e}" }
+        },
+        SelBubbleContent::Done(t) => rsx! {
+            div {
+                class: "{class}",
+                style: "{style}",
+                dir: "rtl",
+                lang: "ar",
+                "{t}"
+            }
+        },
+    }
+}
+
 // ---------- Screens ----------
 
 fn lead_story(
@@ -1333,6 +1697,7 @@ fn App() -> Element {
     let section = use_signal_sync(|| SectionData::loading(0, String::new()));
     let reader_sig = use_signal_sync(ReaderData::empty);
     let translate_ui = use_signal_sync(TranslateUi::default);
+    let selection_ui = use_signal_sync(SelectionUi::default);
     let summaries = use_signal_sync(SummaryUi::default);
     let trail = use_signal(|| vec![Screen::Home]);
     use_hook(move || {
@@ -1346,6 +1711,7 @@ fn App() -> Element {
     });
     use_hook(move || install_back_listener(trail, home, section));
     use_hook(move || install_translate_bridge(translate_ui));
+    use_hook(move || install_selection_bridge(selection_ui));
     // On first launch (no saved override), follow the system appearance.
     use_hook(move || {
         if !theme_saved() {
@@ -1377,6 +1743,7 @@ fn App() -> Element {
     use_effect(move || {
         let _ = trail.read();
         reset_translate(translate_ui);
+        dismiss_selection(selection_ui);
     });
 
     // Desktop: focus the web view; Android: no-op.
@@ -1391,6 +1758,7 @@ fn App() -> Element {
     let sec_data = section();
     let rd = reader_sig();
     let tr = translate_ui();
+    let sel_bubble = selection_ui().bubble;
     let sums = summaries();
     let current_theme = theme();
     let theme_attr = match current_theme {
@@ -1433,7 +1801,7 @@ fn App() -> Element {
         document::Title { "Lately" }
         document::Meta {
             name: "viewport",
-            content: "width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content",
+            content: "width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content",
         }
         if !desktop_css.is_empty() {
             style { dangerous_inner_html: "{desktop_css}" }
@@ -1592,6 +1960,10 @@ fn App() -> Element {
                     Screen::Reader(_) => { reader_page(rd, reader_sig, tr.clone(), summaries, trail, home, section) },
                     Screen::Settings => rsx! { settings_ui::SettingsScreen {} },
                 }
+            }
+
+            if let Some(b) = sel_bubble {
+                {selection_bubble(b)}
             }
 
             if show_translate {
