@@ -139,6 +139,19 @@ fn takeaway_text(line: &str) -> Option<String> {
     }
 }
 
+fn has_bullet_marker(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.starts_with(|c: char| matches!(c, '-' | '*' | '•' | '–' | '—')) {
+        return true;
+    }
+    let digits = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits > 0 && digits <= 2 {
+        let rest = &trimmed[digits..];
+        return rest.starts_with('.') || rest.starts_with(')');
+    }
+    false
+}
+
 fn strip_bullet_marker(line: &str) -> String {
     let trimmed = line.trim();
     let mut s = trimmed
@@ -187,6 +200,7 @@ pub fn format_summary_bullets(raw: &str) -> Result<String, String> {
         return Err("The AI service gave an unexpected answer.".to_string());
     }
     let mut bullets: Vec<String> = Vec::new();
+    let mut plain_lines: Vec<String> = Vec::new();
     let mut takeaway: Option<String> = None;
     for line in trimmed.lines() {
         let line = line.trim();
@@ -200,15 +214,22 @@ pub fn format_summary_bullets(raw: &str) -> Result<String, String> {
             continue;
         }
         let item = strip_bullet_marker(line);
-        if !item.is_empty() {
+        if item.is_empty() {
+            continue;
+        }
+        if has_bullet_marker(line) {
             bullets.push(item);
+        } else {
+            plain_lines.push(item);
         }
     }
     if bullets.is_empty() {
-        let sentences = split_sentences(trimmed);
+        // No bullet markers: treat the reply as prose and split it into sentences.
+        let joined = plain_lines.join(" ");
+        let sentences = split_sentences(&joined);
         if sentences.len() <= 1 {
-            if takeaway.is_none() {
-                takeaway = Some(trimmed.trim_matches('*').trim().to_string());
+            if takeaway.is_none() && !joined.trim().is_empty() {
+                takeaway = Some(joined.trim_matches('*').trim().to_string());
             }
         } else {
             if takeaway.is_none() {
@@ -218,6 +239,8 @@ pub fn format_summary_bullets(raw: &str) -> Result<String, String> {
                 bullets.push(s.clone());
             }
         }
+    } else {
+        bullets.extend(plain_lines);
     }
     if bullets.is_empty() {
         if let Some(t) = takeaway.clone() {
