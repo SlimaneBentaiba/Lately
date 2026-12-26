@@ -142,7 +142,7 @@ fn takeaway_text(line: &str) -> Option<String> {
 fn strip_bullet_marker(line: &str) -> String {
     let trimmed = line.trim();
     let mut s = trimmed
-        .trim_start_matches(['-', '*', '•', '–', '—'])
+        .trim_start_matches(|c: char| matches!(c, '-' | '*' | '•' | '–' | '—'))
         .trim();
     let digits = s.chars().take_while(|c| c.is_ascii_digit()).count();
     if digits > 0 && digits <= 2 {

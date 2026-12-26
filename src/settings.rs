@@ -20,7 +20,6 @@ pub struct ProviderConfig {
     pub api_key: String,
 }
 
-#[derive(Clone, PartialEq, Debug)]
 pub const TRANSLATE_ENGINE_GOOGLE: &str = "google";
 pub const TRANSLATE_ENGINE_GEMINI: &str = "gemini";
 pub const ARTICLE_ENGINE_GEMINI: &str = "gemini";
