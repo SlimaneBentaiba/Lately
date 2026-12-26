@@ -81,7 +81,15 @@ fn android_files_dir() -> Option<PathBuf> {
 }
 
 /// Open a web page in the system browser with an Android VIEW intent.
+/// A JNI or context panic is logged and ignored so it never aborts the app.
 pub fn open_url(url: &str) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open_url_inner(url)));
+    if result.is_err() {
+        logcat("panic category=jni_panic location=open_url");
+    }
+}
+
+fn open_url_inner(url: &str) {
     use jni::objects::{JObject, JValue};
 
     let run = |env: &mut jni::JNIEnv, context: &JObject| -> Option<()> {
@@ -138,7 +146,17 @@ pub fn open_url(url: &str) {
 
 /// Match the Android status and navigation bars to the active theme.
 /// `paper = true` means the Paper theme; `false` means Night.
+/// A JNI or Window panic is logged and ignored so it never aborts the app.
 pub fn apply_system_bars(paper: bool) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        apply_system_bars_inner(paper)
+    }));
+    if result.is_err() {
+        logcat("panic category=jni_panic location=apply_system_bars");
+    }
+}
+
+fn apply_system_bars_inner(paper: bool) {
     use jni::objects::{JObject, JValue};
 
     let (bg, light_icons): (i32, bool) = if paper {

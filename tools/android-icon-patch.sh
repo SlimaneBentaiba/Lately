@@ -120,6 +120,45 @@ if 'android:windowSoftInputMode="adjustResize"' not in path.read_text():
 print("Manifest patched: windowSoftInputMode=adjustResize")
 PY
 
+# Set a unique APK version so the installed build is easy to identify.
+# CI sets GITHUB_RUN_NUMBER and GITHUB_SHA.
+repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+gradle_file="$(dirname "$app_main")/build.gradle.kts"
+if [ ! -f "$gradle_file" ]; then
+  echo "ERROR: Gradle build file not found: $gradle_file" >&2
+  exit 1
+fi
+base_version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$repo_root/Cargo.toml" | head -n 1)
+base_version="${LATELY_BASE_VERSION:-${base_version:-0.1.0}}"
+version_code="${LATELY_VERSION_CODE:-${GITHUB_RUN_NUMBER:-1}}"
+commit_sha="${LATELY_COMMIT_SHA:-${GITHUB_SHA:-$(git -C "$repo_root" rev-parse HEAD 2>/dev/null || true)}}"
+short_sha="${commit_sha:0:7}"
+if [ -z "$short_sha" ]; then
+  short_sha="local"
+fi
+if [ -n "${GITHUB_RUN_NUMBER:-}" ]; then
+  version_name="${base_version}-${short_sha}-b${GITHUB_RUN_NUMBER}"
+else
+  version_name="${base_version}-${short_sha}"
+fi
+python3 - "$gradle_file" "$version_code" "$version_name" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+code, name = sys.argv[2], sys.argv[3]
+if not code.isdigit() or int(code) < 1:
+    sys.exit(f"ERROR: versionCode must be a positive integer, got {code!r}")
+text = path.read_text()
+new, n1 = re.subn(r'versionCode\s*=\s*\d+', f'versionCode = {int(code)}', text, count=1)
+new, n2 = re.subn(r'versionName\s*=\s*"[^"]*"', f'versionName = "{name}"', new, count=1)
+if n1 != 1 or n2 != 1:
+    sys.exit(f"ERROR: failed to set version fields in {path}")
+path.write_text(new)
+print(f"Version patched: versionCode={int(code)} versionName={name}")
+PY
+
 # Rebuild the APK with the new resources.
 android_root=$(dirname "$(dirname "$(dirname "$app_main")")")
 cd "$android_root"
