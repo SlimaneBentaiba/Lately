@@ -21,12 +21,37 @@ pub struct ProviderConfig {
 }
 
 #[derive(Clone, PartialEq, Debug)]
+pub const TRANSLATE_ENGINE_GOOGLE: &str = "google";
+pub const TRANSLATE_ENGINE_GEMINI: &str = "gemini";
+pub const ARTICLE_ENGINE_GEMINI: &str = "gemini";
+pub const DEFAULT_GOOGLE_TRANSLATE_ENDPOINT: &str =
+    "https://translation.googleapis.com/language/translate/v2";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GoogleTranslateConfig {
+    pub api_key: String,
+    pub endpoint: String,
+}
+
+#[derive(Clone, PartialEq, Debug)]
 pub struct SettingsForm {
     pub preset: String,
     pub base_url: String,
     pub model: String,
     pub api_key: String,
     pub translate_model: String,
+    /// Engine for instant selection lookup: "google" (default) or "gemini".
+    pub translate_engine: String,
+    /// Google Cloud Translation key. Never reused from the Gemini key.
+    pub translate_google_api_key: String,
+    /// Optional custom Google Translate endpoint.
+    pub translate_google_endpoint: String,
+    /// Engine for full-page translation and summaries. Always "gemini".
+    pub article_engine: String,
+    /// Gemini credentials used by Summary & Article tasks.
+    pub article_api_key: String,
+    pub article_model: String,
+    pub article_base_url: String,
     pub threshold: String,
     pub interests: Vec<InterestRow>,
     pub save_status: Option<String>,
@@ -47,6 +72,13 @@ impl Default for SettingsForm {
             model: String::new(),
             api_key: String::new(),
             translate_model: String::new(),
+            translate_engine: TRANSLATE_ENGINE_GOOGLE.to_string(),
+            translate_google_api_key: String::new(),
+            translate_google_endpoint: String::new(),
+            article_engine: ARTICLE_ENGINE_GEMINI.to_string(),
+            article_api_key: String::new(),
+            article_model: String::new(),
+            article_base_url: String::new(),
             threshold: "7".to_string(),
             interests: Vec::new(),
             save_status: None,
@@ -128,6 +160,96 @@ pub fn active_provider(conn: &Connection) -> String {
 
 /// Resolve the active provider configuration. Never falls back to the legacy
 /// global key or to another provider's key.
+/// Normalize the quick Translate engine. Unknown values use Google, the fast default.
+pub fn normalize_translate_engine(value: &str) -> String {
+    if value.trim().eq_ignore_ascii_case(TRANSLATE_ENGINE_GEMINI) {
+        TRANSLATE_ENGINE_GEMINI.to_string()
+    } else {
+        TRANSLATE_ENGINE_GOOGLE.to_string()
+    }
+}
+
+/// The saved quick Translate engine: Google Translate API by default.
+pub fn translate_engine(conn: &Connection) -> String {
+    let raw = db::setting_get(conn, "translate_engine")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    normalize_translate_engine(&raw)
+}
+
+/// The Summary & Article engine. Article tasks always route to Gemini.
+pub fn article_engine(_conn: &Connection) -> String {
+    ARTICLE_ENGINE_GEMINI.to_string()
+}
+
+/// The Google Translate endpoint, with the official v2 URL as the default.
+pub fn google_translate_endpoint(conn: &Connection) -> String {
+    let raw = db::setting_get(conn, "translate_google_endpoint")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        DEFAULT_GOOGLE_TRANSLATE_ENDPOINT.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Resolve the Google Translate API configuration. The Gemini key is never
+/// used as a fallback. A missing Translate key gives a clear message.
+pub fn resolve_google_translate_config(
+    conn: &Connection,
+) -> Result<GoogleTranslateConfig, String> {
+    let api_key = db::setting_get(conn, "translate_google_api_key")
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if api_key.is_empty() {
+        return Err(
+            "Google Translate API key is missing. Add it in Settings under Translate, or choose Gemini for Translate."
+                .to_string(),
+        );
+    }
+    let endpoint = google_translate_endpoint(conn);
+    if !(endpoint.starts_with("https://") || endpoint.starts_with("http://")) {
+        return Err("The Google Translate endpoint must start with https://.".to_string());
+    }
+    Ok(GoogleTranslateConfig { api_key, endpoint })
+}
+
+/// Resolve the Gemini configuration used by Summary & Article tasks and by
+/// Gemini-mode selection translation. Uses only the Gemini provider key.
+pub fn resolve_gemini_config(
+    conn: &Connection,
+    model_override: Option<&str>,
+) -> Result<ai::AiConfig, String> {
+    let mut cfg = load_provider(conn, "gemini");
+    if let Some(alt) = model_override {
+        let alt = alt.trim();
+        if !alt.is_empty() {
+            cfg.model = alt.to_string();
+        }
+    }
+    if cfg.api_key.trim().is_empty() {
+        return Err(
+            "Gemini API key is missing. Add it in Settings under Summary & Article."
+                .to_string(),
+        );
+    }
+    if cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {
+        return Err("Fill in the Gemini base URL and model in Settings.".to_string());
+    }
+    Ok(ai::AiConfig {
+        base_url: cfg.base_url,
+        model: cfg.model,
+        api_key: cfg.api_key,
+    })
+}
+
 pub fn resolve_ai_config(
     conn: &Connection,
     model_override: Option<&str>,
@@ -205,6 +327,20 @@ pub fn load_form_from(conn: &Connection) -> SettingsForm {
         .ok()
         .flatten()
         .unwrap_or_default();
+    let translate_engine = translate_engine(conn);
+    let translate_google_api_key = db::setting_get(conn, "translate_google_api_key")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let translate_google_endpoint = db::setting_get(conn, "translate_google_endpoint")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let article_engine = article_engine(conn);
+    let gemini = drafts
+        .get("gemini")
+        .cloned()
+        .unwrap_or_else(|| load_provider(conn, "gemini"));
     let thr = db::setting_get(conn, "interest_threshold")
         .ok()
         .flatten()
@@ -227,6 +363,13 @@ pub fn load_form_from(conn: &Connection) -> SettingsForm {
         model: current.model,
         api_key: current.api_key,
         translate_model,
+        translate_engine,
+        translate_google_api_key,
+        translate_google_endpoint,
+        article_engine,
+        article_api_key: gemini.api_key,
+        article_model: gemini.model,
+        article_base_url: gemini.base_url,
         threshold,
         interests,
         save_status: None,
@@ -270,6 +413,11 @@ pub fn switch_provider(form: &mut SettingsForm, id: &str) {
     form.base_url = next.base_url;
     form.model = next.model;
     form.api_key = next.api_key;
+    if id == "gemini" {
+        form.article_api_key = form.api_key.clone();
+        form.article_model = form.model.clone();
+        form.article_base_url = form.base_url.clone();
+    }
     form.test_status = None;
     form.save_status = None;
 }
@@ -279,13 +427,53 @@ pub fn switch_provider(form: &mut SettingsForm, id: &str) {
 pub fn save(form: &SettingsForm) {
     let _ = db::with_conn(|c| {
         db::setting_set(c, "ai_preset", &form.preset)?;
-        let cfg = ProviderConfig {
+        let article_cfg = ProviderConfig {
+            base_url: if form.article_base_url.trim().is_empty() {
+                preset_defaults("gemini")
+                    .map(|(b, _)| b.to_string())
+                    .unwrap_or_default()
+            } else {
+                form.article_base_url.trim().to_string()
+            },
+            model: if form.article_model.trim().is_empty() {
+                preset_defaults("gemini")
+                    .map(|(_, m)| m.to_string())
+                    .unwrap_or_default()
+            } else {
+                form.article_model.trim().to_string()
+            },
+            api_key: form.article_api_key.trim().to_string(),
+        };
+        let mut cfg = ProviderConfig {
             base_url: form.base_url.trim().to_string(),
             model: form.model.trim().to_string(),
             api_key: form.api_key.trim().to_string(),
         };
+        // The Summary & Article section owns the Gemini credentials.
+        if form.preset == "gemini" {
+            cfg = article_cfg.clone();
+        }
         save_provider(c, &form.preset, &cfg)?;
+        if form.preset != "gemini" {
+            save_provider(c, "gemini", &article_cfg)?;
+        }
         db::setting_set(c, "ai_translate_model", form.translate_model.trim())?;
+        db::setting_set(
+            c,
+            "translate_engine",
+            &normalize_translate_engine(&form.translate_engine),
+        )?;
+        db::setting_set(
+            c,
+            "translate_google_api_key",
+            form.translate_google_api_key.trim(),
+        )?;
+        db::setting_set(
+            c,
+            "translate_google_endpoint",
+            form.translate_google_endpoint.trim(),
+        )?;
+        db::setting_set(c, "article_engine", ARTICLE_ENGINE_GEMINI)?;
         let thr = form
             .threshold
             .trim()
@@ -465,6 +653,49 @@ mod tests {
             Some("1")
         );
         assert_eq!(legacy_unassigned_key(&conn).as_deref(), Some("orphan-secret"));
+    }
+
+    #[test]
+    fn translate_and_article_engines_and_keys_stay_separate() {
+        let conn = db::memory_conn();
+        save_provider(
+            &conn,
+            "gemini",
+            &ProviderConfig {
+                base_url: "https://generativelanguage.googleapis.com/v1beta/openai".to_string(),
+                model: "gemini-2.0-flash".to_string(),
+                api_key: "gemini-secret".to_string(),
+            },
+        )
+        .unwrap();
+        // Google is the default Translate engine.
+        assert_eq!(translate_engine(&conn), "google");
+        // A Gemini key must not work as a Google Translate key.
+        let err = resolve_google_translate_config(&conn).unwrap_err();
+        assert!(err.contains("Google Translate API key is missing"));
+        // Article tasks use Gemini.
+        assert_eq!(article_engine(&conn), "gemini");
+        assert_eq!(resolve_gemini_config(&conn, None).unwrap().api_key, "gemini-secret");
+        // A separate Google key resolves without touching Gemini.
+        put(&conn, "translate_google_api_key", "google-secret");
+        let g = resolve_google_translate_config(&conn).unwrap();
+        assert_eq!(g.api_key, "google-secret");
+        assert_eq!(g.endpoint, DEFAULT_GOOGLE_TRANSLATE_ENDPOINT);
+        assert_eq!(resolve_gemini_config(&conn, None).unwrap().api_key, "gemini-secret");
+        put(&conn, "translate_google_endpoint", "https://example.test/translate");
+        assert_eq!(
+            resolve_google_translate_config(&conn).unwrap().endpoint,
+            "https://example.test/translate"
+        );
+        put(&conn, "translate_engine", "gemini");
+        assert_eq!(translate_engine(&conn), "gemini");
+    }
+
+    #[test]
+    fn missing_gemini_key_gives_a_clear_message() {
+        let conn = db::memory_conn();
+        let err = resolve_gemini_config(&conn, None).unwrap_err();
+        assert!(err.contains("Gemini API key is missing"));
     }
 
     #[test]

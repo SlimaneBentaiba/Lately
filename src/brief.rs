@@ -90,7 +90,8 @@ fn brief_with_items(
     }
     let key = brief_cache_key(kind, section_id, since, &items);
     generate_cached(&key, || {
-        let cfg = ai::load_config().map_err(|e| e.user_message())?;
+        // Briefs are summary tasks and use Gemini.
+        let cfg = ai::load_gemini_config(None)?;
         let user = format!(
             "Write a short brief of 3 to 5 sentences in English about these new stories. \
              Plain text only, no title, no bullet points.\n\n{}",
@@ -121,7 +122,130 @@ pub fn brief_section(section_id: i64) -> Result<String, String> {
     brief_with_items("section", Some(section_id), since, items)
 }
 
-/// "Summarize" in the Reader.
+fn takeaway_text(line: &str) -> Option<String> {
+    let cleaned = line.trim().trim_matches('*').trim();
+    if !cleaned.to_lowercase().starts_with("takeaway") {
+        return None;
+    }
+    let rest = &cleaned["takeaway".len()..];
+    let rest = rest.trim_start_matches(|c: char| {
+        c.is_whitespace() || c == ':' || c == '-' || c == '—' || c == '*'
+    });
+    let rest = rest.trim().trim_matches('*').trim();
+    if rest.is_empty() {
+        None
+    } else {
+        Some(rest.to_string())
+    }
+}
+
+fn strip_bullet_marker(line: &str) -> String {
+    let trimmed = line.trim();
+    let mut s = trimmed
+        .trim_start_matches(['-', '*', '•', '–', '—'])
+        .trim();
+    let digits = s.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits > 0 && digits <= 2 {
+        let rest = &s[digits..];
+        if rest.starts_with('.') || rest.starts_with(')') {
+            s = rest[1..].trim();
+        }
+    }
+    s.trim_matches('*').trim().to_string()
+}
+
+fn split_sentences(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
+        cur.push(ch);
+        let end = matches!(ch, '.' | '!' | '?');
+        let next_space = chars
+            .get(i + 1)
+            .map(|c| c.is_whitespace())
+            .unwrap_or(true);
+        if end && next_space {
+            let s = cur.trim().to_string();
+            if !s.is_empty() {
+                out.push(s);
+            }
+            cur.clear();
+        }
+    }
+    let s = cur.trim().to_string();
+    if !s.is_empty() {
+        out.push(s);
+    }
+    out
+}
+
+/// Force a Gemini summary into concise bullet points plus one takeaway line.
+pub fn format_summary_bullets(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("The AI service gave an unexpected answer.".to_string());
+    }
+    let mut bullets: Vec<String> = Vec::new();
+    let mut takeaway: Option<String> = None;
+    for line in trimmed.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(t) = takeaway_text(line) {
+            if takeaway.is_none() {
+                takeaway = Some(t);
+            }
+            continue;
+        }
+        let item = strip_bullet_marker(line);
+        if !item.is_empty() {
+            bullets.push(item);
+        }
+    }
+    if bullets.is_empty() {
+        let sentences = split_sentences(trimmed);
+        if sentences.len() <= 1 {
+            if takeaway.is_none() {
+                takeaway = Some(trimmed.trim_matches('*').trim().to_string());
+            }
+        } else {
+            if takeaway.is_none() {
+                takeaway = sentences.last().cloned();
+            }
+            for s in &sentences[..sentences.len() - 1] {
+                bullets.push(s.clone());
+            }
+        }
+    }
+    if bullets.is_empty() {
+        if let Some(t) = takeaway.clone() {
+            bullets.push(t);
+        }
+    }
+    if takeaway.is_none() {
+        if bullets.len() > 1 {
+            takeaway = bullets.pop();
+        } else {
+            takeaway = bullets.first().cloned();
+        }
+    }
+    let mut out = String::new();
+    for b in bullets.iter().take(5) {
+        out.push_str("- ");
+        out.push_str(b.trim());
+        out.push('\n');
+    }
+    if let Some(t) = takeaway {
+        out.push_str("Takeaway: ");
+        out.push_str(t.trim());
+    }
+    Ok(out.trim_end().to_string())
+}
+
+/// "Summarize" in the Reader. Always uses Gemini and returns concise bullets
+/// plus a one-line takeaway.
 pub fn reader_summary(article_id: i64) -> Result<String, String> {
     let full = db::with_conn(|c| db::article_full(c, article_id))
         .map_err(|e| e)?
@@ -137,25 +261,28 @@ pub fn reader_summary(article_id: i64) -> Result<String, String> {
     // Include the article content hash so an edited or re-fetched body is not
     // summarized from an old cached row.
     let body_hash = fnv1a64(&format!("{}\n{}", full.title, text));
-    let key = format!("summary:v2:{article_id}:{body_hash:016x}");
+    // v3: summaries use bullet points plus a one-line takeaway.
+    let key = format!("summary:v3:{article_id}:{body_hash:016x}");
     generate_cached(&key, || {
         if text.chars().count() > 6000 {
             text = text.chars().take(6000).collect();
         }
-        let cfg = ai::load_config().map_err(|e| e.user_message())?;
+        // Summarize always uses Gemini.
+        let cfg = ai::load_gemini_config(None)?;
         let user = format!(
-            "Summarize this article in 3 to 5 sentences in English. Plain text only, no title.\n\n\
-             Title: {}\n\n{}",
+            "Summarize this article in English. Reply with 3 to 5 concise bullet points, each on its own line starting with \"- \". \
+             Then add one final line that starts with \"Takeaway: \" and gives the main point in one short sentence. \
+             No title, no intro, no extra text.\n\nTitle: {}\n\n{}",
             full.title, text
         );
         let out = ai::chat(
             &cfg,
-            "You are a newspaper editor writing a short summary.",
+            "You are a newspaper editor writing a concise summary with bullet points and one takeaway.",
             &user,
-            300,
+            400,
         )
         .map_err(|e| e.user_message())?;
-        clean_reply(out)
+        format_summary_bullets(&out)
     })
 }
 
@@ -177,6 +304,23 @@ mod tests {
         assert_ne!(k1, k4);
         let k5 = brief_cache_key_at("home", None, 100, &items, "us=1.5", "2026-12-23");
         assert_eq!(k1, k5);
+    }
+
+    #[test]
+    fn summary_output_is_bullets_plus_one_takeaway() {
+        let raw = "- First point.\n- Second point.\n- Third point.\nTakeaway: The main idea.";
+        assert_eq!(
+            format_summary_bullets(raw).unwrap(),
+            "- First point.\n- Second point.\n- Third point.\nTakeaway: The main idea."
+        );
+        // Plain prose is converted into bullets and a takeaway line.
+        let prose = format_summary_bullets("One thing happened. Another thing happened. This is the point.").unwrap();
+        assert!(prose.starts_with("- One thing happened.\n- Another thing happened.\n"));
+        assert!(prose.ends_with("Takeaway: This is the point."));
+        // Markdown bullets and numbered lists are cleaned.
+        let cleaned = format_summary_bullets("* A\n1. B\n**Takeaway:** Done").unwrap();
+        assert_eq!(cleaned, "- A\n- B\nTakeaway: Done");
+        assert!(format_summary_bullets("   ").is_err());
     }
 
     #[test]

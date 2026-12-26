@@ -93,10 +93,17 @@ pub fn load_config() -> Result<AiConfig, AiError> {
     build_config(None)
 }
 
-/// Config for translation. Uses the optional translation model, else the fast model.
-pub fn load_translate_config() -> Result<AiConfig, AiError> {
+/// Config for Summary & Article tasks. Always uses the Gemini provider key.
+pub fn load_gemini_config(model_override: Option<&str>) -> Result<AiConfig, String> {
+    db::with_conn(|c| Ok(settings::resolve_gemini_config(c, model_override)))
+        .map_err(|_| "Could not load Gemini settings.".to_string())?
+}
+
+/// Gemini config for translation. Uses the optional translation model, else
+/// the Gemini model from Settings.
+pub fn load_gemini_translate_config() -> Result<AiConfig, String> {
     let alt = get_setting("ai_translate_model");
-    build_config(Some(&alt))
+    load_gemini_config(Some(&alt))
 }
 
 fn http_client() -> Result<Client, AiError> {
