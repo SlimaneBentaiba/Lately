@@ -19,6 +19,16 @@ fn saved_mask_for(id: &str) -> Option<String> {
         .flatten()
 }
 
+fn saved_setting_mask(key: &str) -> Option<String> {
+    crate::refresh::ensure_db();
+    crate::db::with_conn(|c| {
+        Ok(crate::db::setting_get(c, key)?
+            .and_then(|v| settings::key_mask(&v)))
+    })
+    .ok()
+    .flatten()
+}
+
 fn legacy_key_value() -> Option<String> {
     crate::refresh::ensure_db();
     crate::db::with_conn(|c| crate::db::setting_get(c, "ai_api_key"))
@@ -64,7 +74,53 @@ fn test_ai(mut form: Signal<SettingsForm, SyncStorage>) {
     });
 }
 
-fn paste_key(mut form: Signal<SettingsForm, SyncStorage>) {
+/// Test the Gemini key used by the Summary & Article section.
+fn test_article_ai(mut form: Signal<SettingsForm, SyncStorage>) {
+    let g = form.read().clone();
+    if g.test_busy {
+        return;
+    }
+    let key = g.article_api_key.trim().to_string();
+    if key.is_empty() {
+        form.write().test_status =
+            Some("Add a Gemini API key for Summary & Article first.".to_string());
+        return;
+    }
+    let (def_base, def_model) = settings::preset_defaults("gemini").unwrap_or(("", ""));
+    let base = if g.article_base_url.trim().is_empty() {
+        def_base.to_string()
+    } else {
+        g.article_base_url.trim().to_string()
+    };
+    let model = if g.article_model.trim().is_empty() {
+        def_model.to_string()
+    } else {
+        g.article_model.trim().to_string()
+    };
+    {
+        let mut f = form.write();
+        f.test_busy = true;
+        f.test_status = Some("Testing Gemini...".to_string());
+        f.save_status = None;
+    }
+    std::thread::spawn(move || {
+        let cfg = ai::AiConfig {
+            base_url: base,
+            model,
+            api_key: key,
+        };
+        let res = ai::test_connection(&cfg);
+        let msg = match res {
+            Ok(()) => "Gemini connection OK. The key works.".to_string(),
+            Err(e) => format!("Connection failed. {}", e.user_message()),
+        };
+        let mut f = form.write();
+        f.test_busy = false;
+        f.test_status = Some(msg);
+    });
+}
+
+fn paste_key(mut form: Signal<SettingsForm, SyncStorage>, field: &'static str) {
     spawn(async move {
         let mut eval = document::eval(
             "navigator.clipboard.readText().then(function (t) { dioxus.send(t); }).catch(function () { dioxus.send(''); });",
@@ -72,7 +128,21 @@ fn paste_key(mut form: Signal<SettingsForm, SyncStorage>) {
         if let Ok(text) = eval.recv::<String>().await {
             let text = text.trim().to_string();
             if !text.is_empty() {
-                form.write().api_key = text;
+                let mut g = form.write();
+                match field {
+                    "article_api_key" => {
+                        g.article_api_key = text.clone();
+                        if g.preset == "gemini" {
+                            g.api_key = text;
+                        }
+                    }
+                    "translate_google_api_key" => {
+                        g.translate_google_api_key = text;
+                    }
+                    _ => {
+                        g.api_key = text;
+                    }
+                }
             }
         }
     });
@@ -81,9 +151,19 @@ fn paste_key(mut form: Signal<SettingsForm, SyncStorage>) {
 fn save_all(mut form: Signal<SettingsForm, SyncStorage>) {
     let g = form.read().clone();
     settings::save(&g);
+    let missing_google = g.translate_engine == settings::TRANSLATE_ENGINE_GOOGLE
+        && g.translate_google_api_key.trim().is_empty();
     let mut f = form.write();
     f.test_status = None;
-    f.save_status = Some(format!("Saved on this device for {}.", provider_label(&g.preset)));
+    f.save_status = Some(if missing_google {
+        "Saved. Google Translate API key is missing: add it in Translate, or choose Gemini for Translate."
+            .to_string()
+    } else if g.translate_engine == settings::TRANSLATE_ENGINE_GEMINI {
+        "Saved on this device. Translate and Summary & Article use Gemini.".to_string()
+    } else {
+        "Saved on this device. Translate uses Google Translate API; Summary & Article uses Gemini."
+            .to_string()
+    });
     f.legacy_unassigned = false;
     f.legacy_assign = false;
 }
@@ -126,6 +206,8 @@ pub fn SettingsScreen() -> Element {
     crate::refresh::ensure_db();
     let mut form = use_signal_sync(SettingsForm::load);
     let mut show_key = use_signal(|| false);
+    let mut show_article_key = use_signal(|| false);
+    let mut show_google_key = use_signal(|| false);
     let theme_sig = use_context::<Signal<Theme>>();
     let sections: Vec<String> = crate::db::with_conn(|c| crate::db::sections(c))
         .unwrap_or_default()
@@ -140,6 +222,8 @@ pub fn SettingsScreen() -> Element {
     let f = form();
     let current_theme = theme_sig();
     let saved_mask = saved_mask_for(&f.preset);
+    let gemini_mask = saved_mask_for("gemini");
+    let google_mask = saved_setting_mask("translate_google_api_key");
     let status = f.test_status.clone().or_else(|| f.save_status.clone());
     let is_custom = f.preset == "custom";
     let testing = f.test_busy;
@@ -148,6 +232,10 @@ pub fn SettingsScreen() -> Element {
     let paper_on = current_theme == Theme::Paper;
     let night_on = current_theme == Theme::Night;
     let legacy_available = f.legacy_unassigned;
+    let google_engine_on = f.translate_engine == settings::TRANSLATE_ENGINE_GOOGLE;
+    let gemini_translate_on = !google_engine_on;
+    let google_key_missing = google_engine_on && f.translate_google_api_key.trim().is_empty();
+    let default_google_endpoint = settings::DEFAULT_GOOGLE_TRANSLATE_ENDPOINT;
 
     rsx! {
         main { class: "settings",
@@ -157,9 +245,257 @@ pub fn SettingsScreen() -> Element {
             }
 
             section { class: "settings-section",
-                h3 { class: "settings-h", "AI" }
+                h3 { class: "settings-h", "Translate" }
                 p { class: "settings-note",
-                    "Each provider keeps its own API key, model and base URL, saved only on this device (not encrypted). Keys are never logged."
+                    "Instant lookup for selected words and short phrases. Google Translate API is the fast default."
+                }
+                h4 { class: "settings-step", "Engine" }
+                div { class: "provider-list",
+                    button {
+                        class: if google_engine_on { "provider-row provider-on" } else { "provider-row" },
+                        r#type: "button",
+                        "aria-pressed": "{google_engine_on}",
+                        "aria-label": "Use Google Translate API for quick translation",
+                        onclick: move |_| {
+                            form.write().translate_engine =
+                                settings::TRANSLATE_ENGINE_GOOGLE.to_string();
+                        },
+                        span { class: "provider-mark", if google_engine_on { "✓" } else { "" } }
+                        span { "Google Translate API" }
+                    }
+                    button {
+                        class: if gemini_translate_on { "provider-row provider-on" } else { "provider-row" },
+                        r#type: "button",
+                        "aria-pressed": "{gemini_translate_on}",
+                        "aria-label": "Use Gemini for quick translation",
+                        onclick: move |_| {
+                            form.write().translate_engine =
+                                settings::TRANSLATE_ENGINE_GEMINI.to_string();
+                        },
+                        span { class: "provider-mark", if gemini_translate_on { "✓" } else { "" } }
+                        span { "Gemini" }
+                    }
+                }
+                if google_engine_on {
+                    label { class: "field",
+                        span { class: "field-label", "Google Translate API key" }
+                        div { class: "key-row",
+                            input {
+                                r#type: if show_google_key() { "text" } else { "password" },
+                                class: "field-input",
+                                autocomplete: "off",
+                                spellcheck: "false",
+                                aria_label: "Google Translate API key",
+                                value: "{f.translate_google_api_key}",
+                                oninput: move |e| {
+                                    form.write().translate_google_api_key = e.value()
+                                }
+                            }
+                            button {
+                                class: "btn btn-small",
+                                r#type: "button",
+                                "aria-label": if show_google_key() { "Hide Google Translate API key" } else { "Show Google Translate API key" },
+                                onclick: move |_| {
+                                    let v = show_google_key();
+                                    show_google_key.set(!v);
+                                },
+                                if show_google_key() { "Hide" } else { "Show" }
+                            }
+                            button {
+                                class: "btn btn-small",
+                                r#type: "button",
+                                "aria-label": "Paste Google Translate API key from clipboard",
+                                onclick: move |_| paste_key(form, "translate_google_api_key"),
+                                "Paste"
+                            }
+                        }
+                    }
+                    if google_key_missing {
+                        p { class: "settings-note saved-key", role: "alert",
+                            "Google Translate API key is missing. Add a key for Google Translate API, or choose Gemini for Translate."
+                        }
+                    }
+                    if let Some(mask) = google_mask.clone() {
+                        p { class: "settings-note saved-key",
+                            "A Google Translate API key is saved on this device: {mask}"
+                        }
+                    } else {
+                        p { class: "settings-note saved-key",
+                            "No Google Translate API key is saved yet."
+                        }
+                    }
+                    label { class: "field",
+                        span { class: "field-label", "Endpoint (optional)" }
+                        input {
+                            r#type: "url",
+                            class: "field-input",
+                            autocomplete: "off",
+                            spellcheck: "false",
+                            aria_label: "Google Translate endpoint",
+                            placeholder: "{default_google_endpoint}",
+                            value: "{f.translate_google_endpoint}",
+                            oninput: move |e| form.write().translate_google_endpoint = e.value()
+                        }
+                    }
+                    p { class: "settings-note",
+                        "Use a Google Cloud Translation API key. Lately never reuses your Gemini key as a Google Translate key."
+                    }
+                    button {
+                        class: "link-btn",
+                        r#type: "button",
+                        onclick: move |_| {
+                            crate::reader::open_url("https://console.cloud.google.com/apis/credentials")
+                        },
+                        "Get a Google Translate API key"
+                    }
+                } else {
+                    p { class: "settings-note",
+                        "Gemini handles instant lookups. It uses the Gemini API key and model in Summary & Article."
+                    }
+                    if let Some(mask) = gemini_mask.clone() {
+                        p { class: "settings-note saved-key",
+                            "A Gemini API key is saved on this device: {mask}"
+                        }
+                    }
+                }
+                div { class: "settings-actions",
+                    button {
+                        class: "btn btn-primary",
+                        r#type: "button",
+                        onclick: move |_| save_all(form),
+                        "Save"
+                    }
+                    if let Some(s) = status.clone() {
+                        span { class: "status-text", "role": "status", "{s}" }
+                    }
+                }
+            }
+
+            section { class: "settings-section",
+                h3 { class: "settings-h", "Summary & Article" }
+                p { class: "settings-note",
+                    "Full-page and article translation, Summarize, and Brief use Gemini. The key stays on this device."
+                }
+                h4 { class: "settings-step", "Engine" }
+                div { class: "provider-list",
+                    button {
+                        class: "provider-row provider-on",
+                        r#type: "button",
+                        "aria-pressed": "true",
+                        "aria-label": "Gemini is the engine for Summary and Article",
+                        span { class: "provider-mark", "✓" }
+                        span { "Gemini" }
+                    }
+                }
+                label { class: "field",
+                    span { class: "field-label", "Gemini API key" }
+                    div { class: "key-row",
+                        input {
+                            r#type: if show_article_key() { "text" } else { "password" },
+                            class: "field-input",
+                            autocomplete: "off",
+                            spellcheck: "false",
+                            aria_label: "Gemini API key for Summary and Article",
+                            value: "{f.article_api_key}",
+                            oninput: move |e| {
+                                let mut g = form.write();
+                                g.article_api_key = e.value();
+                                if g.preset == "gemini" {
+                                    g.api_key = g.article_api_key.clone();
+                                }
+                            }
+                        }
+                        button {
+                            class: "btn btn-small",
+                            r#type: "button",
+                            "aria-label": if show_article_key() { "Hide Gemini API key" } else { "Show Gemini API key" },
+                            onclick: move |_| {
+                                let v = show_article_key();
+                                show_article_key.set(!v);
+                            },
+                            if show_article_key() { "Hide" } else { "Show" }
+                        }
+                        button {
+                            class: "btn btn-small",
+                            r#type: "button",
+                            "aria-label": "Paste Gemini API key from clipboard",
+                            onclick: move |_| paste_key(form, "article_api_key"),
+                            "Paste"
+                        }
+                    }
+                }
+                if let Some(mask) = gemini_mask.clone() {
+                    p { class: "settings-note saved-key",
+                        "A Gemini API key is saved on this device: {mask}"
+                    }
+                } else {
+                    p { class: "settings-note saved-key",
+                        "No Gemini API key is saved for Summary & Article yet."
+                    }
+                }
+                button {
+                    class: "link-btn",
+                    r#type: "button",
+                    onclick: move |_| crate::reader::open_url("https://aistudio.google.com/apikey"),
+                    "Get a Gemini API key"
+                }
+                h4 { class: "settings-step", "Model" }
+                label { class: "field",
+                    span { class: "field-label", "Gemini model" }
+                    input {
+                        r#type: "text",
+                        class: "field-input",
+                        autocomplete: "off",
+                        spellcheck: "false",
+                        aria_label: "Gemini model for Summary and Article",
+                        placeholder: "gemini-2.0-flash",
+                        value: "{f.article_model}",
+                        oninput: move |e| {
+                            let mut g = form.write();
+                            g.article_model = e.value();
+                            if g.preset == "gemini" {
+                                g.model = g.article_model.clone();
+                            }
+                        }
+                    }
+                }
+                label { class: "field",
+                    span { class: "field-label", "Gemini translation model (optional)" }
+                    input {
+                        r#type: "text",
+                        class: "field-input",
+                        autocomplete: "off",
+                        spellcheck: "false",
+                        aria_label: "Gemini translation model",
+                        placeholder: "Same as the Gemini model above",
+                        value: "{f.translate_model}",
+                        oninput: move |e| form.write().translate_model = e.value()
+                    }
+                }
+                div { class: "settings-actions",
+                    button {
+                        class: "btn",
+                        r#type: "button",
+                        disabled: testing,
+                        onclick: move |_| test_article_ai(form),
+                        if testing { "Testing..." } else { "Test Gemini" }
+                    }
+                    button {
+                        class: "btn btn-primary",
+                        r#type: "button",
+                        onclick: move |_| save_all(form),
+                        "Save"
+                    }
+                    if let Some(s) = status.clone() {
+                        span { class: "status-text", "role": "status", "{s}" }
+                    }
+                }
+            }
+
+            section { class: "settings-section",
+                h3 { class: "settings-h", "Scoring provider" }
+                p { class: "settings-note",
+                    "Used to score stories by your interests. Each provider keeps its own API key, model and base URL, saved only on this device (not encrypted). Keys are never logged."
                 }
 
                 h4 { class: "settings-step",
@@ -186,7 +522,13 @@ pub fn SettingsScreen() -> Element {
                             spellcheck: "false",
                             aria_label: "API key for {provider_label}",
                             value: "{f.api_key}",
-                            oninput: move |e| form.write().api_key = e.value()
+                            oninput: move |e| {
+                                let mut g = form.write();
+                                g.api_key = e.value();
+                                if g.preset == "gemini" {
+                                    g.article_api_key = g.api_key.clone();
+                                }
+                            }
                         }
                         button {
                             class: "btn btn-small",
@@ -202,7 +544,7 @@ pub fn SettingsScreen() -> Element {
                             class: "btn btn-small",
                             r#type: "button",
                             "aria-label": "Paste API key from clipboard",
-                            onclick: move |_| paste_key(form),
+                            onclick: move |_| paste_key(form, "api_key"),
                             "Paste"
                         }
                     }
@@ -260,7 +602,13 @@ pub fn SettingsScreen() -> Element {
                         spellcheck: "false",
                         aria_label: "Model for {provider_label}",
                         value: "{f.model}",
-                        oninput: move |e| form.write().model = e.value()
+                        oninput: move |e| {
+                            let mut g = form.write();
+                            g.model = e.value();
+                            if g.preset == "gemini" {
+                                g.article_model = g.model.clone();
+                            }
+                        }
                     }
                 }
                 if is_custom {
@@ -276,19 +624,6 @@ pub fn SettingsScreen() -> Element {
                             value: "{f.base_url}",
                             oninput: move |e| form.write().base_url = e.value()
                         }
-                    }
-                }
-                label { class: "field",
-                    span { class: "field-label", "Translation model (optional)" }
-                    input {
-                        r#type: "text",
-                        class: "field-input",
-                        autocomplete: "off",
-                        spellcheck: "false",
-                        aria_label: "Translation model",
-                        placeholder: "Same as the model above",
-                        value: "{f.translate_model}",
-                        oninput: move |e| form.write().translate_model = e.value()
                     }
                 }
 
@@ -393,7 +728,7 @@ pub fn SettingsScreen() -> Element {
                         oninput: move |e| form.write().threshold = e.value()
                     }
                 }
-                p { class: "settings-note", "Press Save in the AI provider section to keep these changes." }
+                p { class: "settings-note", "Press Save to keep these changes." }
             }
 
             section { class: "settings-section",

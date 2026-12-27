@@ -151,7 +151,8 @@ pub fn translate_blocks(blocks: &[RawBlock]) -> Result<HashMap<String, String>, 
     if blocks.is_empty() {
         return Ok(HashMap::new());
     }
-    let cfg = ai::load_translate_config().map_err(|e| e.user_message())?;
+    // Article/page translation always uses Gemini, never the quick Google engine.
+    let cfg = ai::load_gemini_translate_config()?;
     let payload: Vec<Value> = blocks
         .iter()
         .map(|b| serde_json::json!({ "key": b.key, "text": b.text }))

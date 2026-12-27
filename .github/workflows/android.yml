@@ -90,6 +90,8 @@ jobs:
         run: cargo test --locked
 
       - name: Build debug APK
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
         run: dx build --platform android --target aarch64-linux-android
 
       - name: Apply Lately app icon
@@ -102,6 +104,30 @@ jobs:
           test -n "$apk"
           echo "path=$apk" >> "$GITHUB_OUTPUT"
           ls -lh "$apk"
+
+      - name: Verify 16 KB ELF page alignment
+        run: |
+          apk="${{ steps.apk.outputs.path }}"
+          test -f "$apk"
+          rm -rf "$RUNNER_TEMP/elf-check" && mkdir -p "$RUNNER_TEMP/elf-check"
+          unzip -o -q "$apk" "lib/*/libmain.so" -d "$RUNNER_TEMP/elf-check"
+          so=$(find "$RUNNER_TEMP/elf-check" -name libmain.so | head -n 1)
+          test -n "$so"
+          echo "Checking ELF alignment: $so"
+          readelf_bin="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          if [ ! -x "$readelf_bin" ]; then readelf_bin=readelf; fi
+          "$readelf_bin" -lW "$so" | tee "$RUNNER_TEMP/elf-check/headers.txt"
+          awk '
+            $1 == "LOAD" {
+              loads += 1
+              if ($NF != "0x4000") { bad = 1; print "BAD PT_LOAD alignment: " $0 }
+            }
+            END {
+              if (loads == 0) { print "ERROR: no PT_LOAD segments found"; exit 1 }
+              if (bad) { print "ERROR: libmain.so is not aligned for 16 KB pages"; exit 1 }
+              print "OK: all " loads " PT_LOAD segments use 0x4000 (16 KB) alignment"
+            }
+          ' "$RUNNER_TEMP/elf-check/headers.txt"
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
@@ -209,6 +235,8 @@ jobs:
         run: cargo test --locked
 
       - name: Build release APK
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
         run: dx build --platform android --target aarch64-linux-android --release
 
       - name: Apply Lately app icon
@@ -221,6 +249,30 @@ jobs:
           test -n "$apk"
           echo "path=$apk" >> "$GITHUB_OUTPUT"
           ls -lh "$apk"
+
+      - name: Verify 16 KB ELF page alignment
+        run: |
+          apk="${{ steps.apk.outputs.path }}"
+          test -f "$apk"
+          rm -rf "$RUNNER_TEMP/elf-check" && mkdir -p "$RUNNER_TEMP/elf-check"
+          unzip -o -q "$apk" "lib/*/libmain.so" -d "$RUNNER_TEMP/elf-check"
+          so=$(find "$RUNNER_TEMP/elf-check" -name libmain.so | head -n 1)
+          test -n "$so"
+          echo "Checking ELF alignment: $so"
+          readelf_bin="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          if [ ! -x "$readelf_bin" ]; then readelf_bin=readelf; fi
+          "$readelf_bin" -lW "$so" | tee "$RUNNER_TEMP/elf-check/headers.txt"
+          awk '
+            $1 == "LOAD" {
+              loads += 1
+              if ($NF != "0x4000") { bad = 1; print "BAD PT_LOAD alignment: " $0 }
+            }
+            END {
+              if (loads == 0) { print "ERROR: no PT_LOAD segments found"; exit 1 }
+              if (bad) { print "ERROR: libmain.so is not aligned for 16 KB pages"; exit 1 }
+              print "OK: all " loads " PT_LOAD segments use 0x4000 (16 KB) alignment"
+            }
+          ' "$RUNNER_TEMP/elf-check/headers.txt"
 
       - name: Upload release APK
         uses: actions/upload-artifact@v4
