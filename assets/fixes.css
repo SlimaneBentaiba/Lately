@@ -27,6 +27,8 @@ body,
     grid-row: 1;
     text-align: center;
     white-space: nowrap;
+    min-width: 0;
+    font-size: clamp(44px, 13vw, 104px);
 }
 
 .masthead-row .theme-toggle {
@@ -35,10 +37,10 @@ body,
     justify-self: end;
 }
 
-/* Date line: centered in the full width. */
+/* Date line: centered in the full width under the masthead. */
 .date-row {
     display: grid;
-    grid-template-columns: 48px 1fr 48px;
+    grid-template-columns: minmax(0, 1fr);
     align-items: center;
     column-gap: 0;
     margin-top: var(--sp-8);
@@ -46,7 +48,7 @@ body,
 }
 
 .date-row .date {
-    grid-column: 2;
+    grid-column: 1;
     text-align: center;
 }
 
@@ -250,4 +252,10 @@ body,
     font-size: var(--fs-deck);
     line-height: var(--lh-deck);
     color: var(--text-secondary);
+}
+
+/* Small relevance explanation next to the section label. */
+.why {
+    color: var(--text-tertiary);
+    font-weight: 400;
 }

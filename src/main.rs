@@ -7,6 +7,7 @@ mod platform;
 mod reader;
 mod refresh;
 mod scoring;
+mod selection;
 mod settings;
 mod settings_ui;
 mod shell;
@@ -18,15 +19,8 @@ use refresh::{Card, HomeData, SectionCount, SectionData};
 use settings::SettingsForm;
 use std::collections::HashMap;
 
-const MAIN_CSS: Asset = asset!("/assets/main.css");
-
 /// Pseudo section id used by the desktop Saved page.
 const SAVED_ID: i64 = -1;
-
-const FONT_MASTHEAD: Asset = asset!("/assets/fonts/UnifrakturMaguntia-Book.ttf");
-const FONT_HEADLINE: Asset = asset!("/assets/fonts/playfair-display.ttf");
-const FONT_TEXT: Asset = asset!("/assets/fonts/STIXTwoText-Regular.ttf");
-const FONT_TEXT_SEMIBOLD: Asset = asset!("/assets/fonts/STIXTwoText-SemiBold.ttf");
 
 #[derive(Clone, Copy, PartialEq)]
 enum Theme {
@@ -56,6 +50,7 @@ fn load_theme() -> (Theme, bool) {
     let saved = db::with_conn(|c| db::setting_get(c, "theme"))
         .ok()
         .flatten();
+    platform::diag("startup: stage=theme_loaded");
     match Theme::from_setting(saved.as_deref()) {
         Some(t) => (t, true),
         None => (Theme::Paper, false),
@@ -89,6 +84,29 @@ struct TranslateUi {
     busy: bool,
     error: Option<String>,
     map: HashMap<String, String>,
+    /// Incremented on every reset/navigation so a late response is ignored.
+    generation: u64,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+enum SelBubbleContent {
+    Loading,
+    Done(String),
+    Error(String),
+}
+
+#[derive(Clone, PartialEq, Debug)]
+struct SelBubble {
+    text: String,
+    placement: selection::BubblePlacement,
+    content: SelBubbleContent,
+}
+
+#[derive(Clone, PartialEq, Debug, Default)]
+struct SelectionUi {
+    /// Incremented on every new selection or dismissal so late replies are ignored.
+    generation: u64,
+    bubble: Option<SelBubble>,
 }
 
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -106,7 +124,19 @@ enum BriefJob {
     Reader(i64),
 }
 
+static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
 fn main() {
+    let _ = START.set(std::time::Instant::now());
+    std::panic::set_hook(Box::new(|info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_else(|| "unknown".to_string());
+        // Secret-safe: log the category and source location only, never payloads.
+        platform::diag(&format!("panic category=rust_panic location={loc}"));
+    }));
+    platform::diag("startup: stage=main");
     #[cfg(all(feature = "desktop", not(feature = "mobile")))]
     launch_desktop();
     #[cfg(not(all(feature = "desktop", not(feature = "mobile"))))]
@@ -125,6 +155,8 @@ fn launch_desktop() {
         .with_title("Lately")
         .with_inner_size(LogicalSize::new(1200.0, 760.0))
         .with_min_inner_size(LogicalSize::new(480.0, 560.0))
+        .with_transparent(false)
+        .with_background_color((0, 0, 0, 255))
         // With no saved theme, let the title bar follow Windows until the app decides.
         .with_theme(saved.then(|| platform::window_theme(theme == Theme::Paper)));
     let cfg = shell::platform_config(shell::index_html()).with_window(window);
@@ -151,6 +183,16 @@ fn start_worker(mut state: Signal<HomeData, SyncStorage>) {
         let data = refresh::run();
         state.set(data);
     });
+}
+
+/// Show cached stories at once, then refresh in the background.
+fn bootstrap(mut home: Signal<HomeData, SyncStorage>) {
+    refresh::ensure_db();
+    if let Some(mut cached) = refresh::from_db() {
+        cached.loading = true;
+        home.set(cached);
+    }
+    start_worker(home);
 }
 
 /// Mark `state` as loading and start a feed refresh. Ignore taps while loading.
@@ -195,7 +237,11 @@ fn load_section(section_id: i64, name: String, mut section: Signal<SectionData, 
     section.set(SectionData::loading(section_id, title));
     std::thread::spawn(move || {
         let data = refresh::section_data(section_id);
-        section.set(data);
+        // Ignore a late result if the user already moved to another section.
+        let mut s = section.write();
+        if s.section_id == section_id {
+            *s = data;
+        }
     });
 }
 
@@ -316,6 +362,10 @@ fn open_article(
         std::thread::spawn(move || {
             let res = reader::fetch_and_store(id);
             let mut r = reader_sig.write();
+            // Never apply a late fetch to a different article.
+            if r.article.as_ref().map(|a| a.id) != Some(id) {
+                return;
+            }
             r.loading = false;
             match res {
                 Ok((paragraphs, byline)) => {
@@ -446,6 +496,8 @@ fn brief_box(
     text: Option<String>,
     err: Option<String>,
     extra_class: &str,
+    tkey: &str,
+    tr: TranslateUi,
 ) -> Element {
     if !open {
         return rsx! {};
@@ -462,9 +514,28 @@ fn brief_box(
         return rsx! { div { class: "{class} brief-err", "{e}" } };
     }
     if let Some(t) = text {
-        return rsx! { div { class: "{class}", "{t}" } };
+        let (shown, dir) = block_text(tkey, &t, &tr);
+        return rsx! {
+            div {
+                class: "{class}",
+                "data-tblock": "{tkey}",
+                dir: "{dir}",
+                lang: if dir == "rtl" { "ar" } else { "en" },
+                "{shown}"
+            }
+        };
     }
     rsx! { div { class: "{class}", "Writing…" } }
+}
+
+fn open_summary_text<'a>(sums: &'a SummaryUi, ui_key: &str) -> Option<&'a str> {
+    if !sums.open.get(ui_key).copied().unwrap_or(false) {
+        return None;
+    }
+    sums.text
+        .get(ui_key)
+        .map(String::as_str)
+        .filter(|t| !t.trim().is_empty())
 }
 
 // ---------- Translate button ----------
@@ -506,8 +577,76 @@ fn reset_translate(mut ui: Signal<TranslateUi, SyncStorage>) {
         u.active = false;
         u.busy = false;
         u.error = None;
+        u.generation = u.generation.wrapping_add(1);
     }
     let _ = document::eval(DISARM_JS);
+}
+
+/// Build translation blocks from the Rust-owned screen state. The WebView DOM
+/// only supplies which keys are visible; the text never comes from the DOM.
+fn blocks_for_screen(
+    screen: &Screen,
+    home: &HomeData,
+    section: &SectionData,
+    rd: &ReaderData,
+    sums: &SummaryUi,
+) -> Vec<translate::RawBlock> {
+    let mut out = Vec::new();
+    match screen {
+        Screen::Home => {
+            if let Some(lead) = &home.lead {
+                out.extend(translate::card_blocks(lead.id, &lead.title, &lead.excerpt));
+            }
+            for c in &home.briefs {
+                out.extend(translate::card_blocks(c.id, &c.title, &c.excerpt));
+            }
+            if let Some(t) = open_summary_text(sums, "home") {
+                out.extend(translate::summary_blocks("brief:home", t));
+            }
+        }
+        Screen::Section(id) => {
+            for c in &section.cards {
+                out.extend(translate::card_blocks(c.id, &c.title, &c.excerpt));
+            }
+            let ui_key = format!("section:{id}");
+            if let Some(t) = open_summary_text(sums, &ui_key) {
+                let tkey = format!("brief:section:{id}");
+                out.extend(translate::summary_blocks(&tkey, t));
+            }
+        }
+        Screen::Reader(_) => {
+            if let Some(a) = &rd.article {
+                let ui_key = format!("reader:{}", a.id);
+                let summary = open_summary_text(sums, &ui_key);
+                if rd.loading {
+                    // While loading only the headline is rendered.
+                    let t = a.title.trim();
+                    if !t.is_empty() {
+                        out.push(translate::RawBlock {
+                            key: format!("a{}:h", a.id),
+                            text: t.to_string(),
+                        });
+                    }
+                    if let Some(s) = summary {
+                        out.extend(translate::summary_blocks(
+                            &format!("a{}:s", a.id),
+                            s,
+                        ));
+                    }
+                } else {
+                    out.extend(translate::reader_blocks(
+                        a.id,
+                        &a.title,
+                        &a.excerpt,
+                        &a.paragraphs,
+                        summary,
+                    ));
+                }
+            }
+        }
+        Screen::Settings => {}
+    }
+    out
 }
 
 /// Listen for scroll-away events from the page script.
@@ -522,45 +661,67 @@ fn install_translate_bridge(ui: Signal<TranslateUi, SyncStorage>) {
     });
 }
 
-fn translate_toggle(mut ui: Signal<TranslateUi, SyncStorage>) {
+fn translate_toggle(
+    mut ui: Signal<TranslateUi, SyncStorage>,
+    screen: Screen,
+    home: HomeData,
+    section: SectionData,
+    rd: ReaderData,
+    sums: SummaryUi,
+) {
     let (active, busy) = {
         let u = ui.read();
         (u.active, u.busy)
     };
-    if active || busy {
+    if active {
         reset_translate(ui);
         return;
     }
-    {
+    if !translate::can_start_request(active, busy) {
+        // Ignore repeated taps while a request is in flight.
+        return;
+    }
+    let all_blocks = blocks_for_screen(&screen, &home, &section, &rd, &sums);
+    if all_blocks.is_empty() {
+        let mut u = ui.write();
+        u.error = Some("Nothing to translate here.".to_string());
+        platform::diag("translate: reason=no_text_blocks_on_screen");
+        return;
+    }
+    let generation = {
         let mut u = ui.write();
         u.busy = true;
         u.error = None;
-    }
+        u.generation
+    };
     spawn(async move {
         let script = platform::visible_blocks_js();
         let res = document::eval(script).join::<serde_json::Value>().await;
-        let blocks = match res {
-            Ok(v) => translate::blocks_from_json(&v),
-            Err(_) => Vec::new(),
-        };
+        let visible_keys = res
+            .ok()
+            .map(|v| translate::keys_from_json(&v))
+            .unwrap_or_default();
+        let (blocks, reason) = translate::choose_blocks(&all_blocks, &visible_keys);
+        platform::diag(&format!("translate: reason={reason} blocks={}", blocks.len()));
         if blocks.is_empty() {
             let mut u = ui.write();
-            u.busy = false;
-            u.error = Some("Nothing to translate here.".to_string());
-            let _ = document::eval(DISARM_JS);
+            if translate::result_is_current(u.generation, generation) {
+                u.busy = false;
+                u.error = Some("Nothing to translate here.".to_string());
+            }
             return;
         }
         let cached = translate::cached(&blocks);
         let missing: Vec<translate::RawBlock> = blocks
             .iter()
             .filter(|b| !cached.contains_key(&b.key))
-            .map(|b| translate::RawBlock {
-                key: b.key.clone(),
-                text: b.text.clone(),
-            })
+            .cloned()
             .collect();
         {
             let mut u = ui.write();
+            if !translate::result_is_current(u.generation, generation) {
+                return;
+            }
             u.map.extend(cached);
             if missing.is_empty() {
                 u.busy = false;
@@ -574,6 +735,9 @@ fn translate_toggle(mut ui: Signal<TranslateUi, SyncStorage>) {
         std::thread::spawn(move || {
             let res = translate::translate_blocks(&missing);
             let mut u = ui.write();
+            if !translate::result_is_current(u.generation, generation) {
+                return;
+            }
             u.busy = false;
             match res {
                 Ok(map) => {
@@ -590,12 +754,349 @@ fn translate_toggle(mut ui: Signal<TranslateUi, SyncStorage>) {
 }
 
 fn block_text(key: &str, english: &str, tr: &TranslateUi) -> (String, &'static str) {
-    if tr.active {
-        if let Some(ar) = tr.map.get(key) {
-            return (ar.clone(), "rtl");
+    translate::render_block(tr.active, &tr.map, key, english)
+}
+
+// ---------- Selection translation ----------
+
+/// Minimal page interop: read the text selection and its rect, detect a
+/// double-tap word on touch screens, and report dismissal triggers. All AI
+/// requests, caching and state stay in Rust.
+const SELECTION_JS: &str = r#"
+(function () {
+  var hasBubble = false;
+  var selTimer = null;
+  var dismissTimer = null;
+  var armScrollY = 0;
+  var lastTapTime = 0;
+  var lastTapX = 0;
+  var lastTapY = 0;
+  var touchStartX = 0;
+  var touchStartY = 0;
+  var touchMoved = false;
+  var DOUBLE_TAP_MS = 380;
+  var WORD_CHAR = /[A-Za-z0-9\u00C0-\u02AF\u0600-\u06FF'\u2019-]/;
+
+  function textElement(node) {
+    if (!node) return null;
+    if (node.nodeType === 3) return node.parentElement;
+    return node;
+  }
+
+  function insideText(el) {
+    if (!el || !el.closest) return false;
+    if (el.closest('input, textarea, select, button, .settings, .tr-wrap, .sel-bubble')) return false;
+    return !!(el.closest('[data-tblock]') || el.closest('.reader-body') ||
+      el.closest('.front-main') || el.closest('.section-list') || el.closest('.brief-box'));
+  }
+
+  function sendDismiss() {
+    if (!hasBubble) return;
+    hasBubble = false;
+    dioxus.send({ type: 'dismiss' });
+  }
+
+  function sendSelection() {
+    var sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return false;
+    var text = sel.toString().replace(/\s+/g, ' ').trim();
+    if (!text) return false;
+    var el = textElement(sel.anchorNode);
+    if (!insideText(el)) return false;
+    var r = sel.getRangeAt(0).getBoundingClientRect();
+    if (!r || (r.width <= 0 && r.height <= 0)) return false;
+    hasBubble = true;
+    armScrollY = window.scrollY;
+    dioxus.send({
+      type: 'select',
+      text: text,
+      left: r.left, top: r.top, right: r.right, bottom: r.bottom,
+      vw: window.innerWidth, vh: window.innerHeight
+    });
+    return true;
+  }
+
+  function scheduleSelection(delay) {
+    if (selTimer) clearTimeout(selTimer);
+    selTimer = setTimeout(function () {
+      selTimer = null;
+      sendSelection();
+    }, delay);
+  }
+
+  document.addEventListener('selectionchange', function () {
+    var sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.toString().trim()) {
+      if (dismissTimer) clearTimeout(dismissTimer);
+      dismissTimer = setTimeout(function () {
+        dismissTimer = null;
+        var now = window.getSelection();
+        if (!now || now.isCollapsed || !now.toString().trim()) sendDismiss();
+      }, 220);
+      return;
+    }
+    var el = textElement(sel.anchorNode);
+    if (!insideText(el)) return;
+    scheduleSelection(260);
+  });
+
+  document.addEventListener('mouseup', function (e) {
+    if (e.button !== 0) return;
+    var sel = window.getSelection();
+    if (sel && !sel.isCollapsed && sel.toString().trim()) {
+      scheduleSelection(180);
+    }
+  });
+
+  // A click made while text is selected must not open a story card.
+  document.addEventListener('click', function (e) {
+    var sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.toString().trim()) return;
+    var el = textElement(e.target);
+    if (insideText(el)) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
+
+  function selectWordAt(x, y) {
+    var range = null;
+    try {
+      if (document.caretRangeFromPoint) {
+        range = document.caretRangeFromPoint(x, y);
+      } else if (document.caretPositionFromPoint) {
+        var pos = document.caretPositionFromPoint(x, y);
+        if (pos) {
+          range = document.createRange();
+          range.setStart(pos.offsetNode, pos.offset);
+          range.collapse(true);
+        }
+      }
+    } catch (err) { range = null; }
+    if (!range || !range.startContainer || range.startContainer.nodeType !== 3) return false;
+    var node = range.startContainer;
+    if (!insideText(node.parentElement)) return false;
+    var s = node.nodeValue || '';
+    var i = range.startOffset;
+    if (i > s.length) i = s.length;
+    if (i === s.length && i > 0) i--;
+    if (!WORD_CHAR.test(s.charAt(i))) return false;
+    var a = i;
+    var b = i;
+    while (a > 0 && WORD_CHAR.test(s.charAt(a - 1))) a--;
+    while (b < s.length && WORD_CHAR.test(s.charAt(b))) b++;
+    if (b <= a) return false;
+    var r = document.createRange();
+    r.setStart(node, a);
+    r.setEnd(node, b);
+    var sel = window.getSelection();
+    if (!sel) return false;
+    sel.removeAllRanges();
+    sel.addRange(r);
+    return true;
+  }
+
+  document.addEventListener('touchstart', function (e) {
+    if (e.touches.length === 1) {
+      touchStartX = e.touches[0].clientX;
+      touchStartY = e.touches[0].clientY;
+      touchMoved = false;
+      var sel = window.getSelection();
+      var hasSel = sel && !sel.isCollapsed && sel.toString().trim();
+      if (hasBubble && !hasSel) sendDismiss();
+    } else if (e.touches.length > 1) {
+      // A pinch gesture must not trigger word selection.
+      lastTapTime = 0;
+      touchMoved = true;
+      var cur = window.getSelection();
+      if (cur && cur.removeAllRanges) cur.removeAllRanges();
+      sendDismiss();
+    }
+  }, { passive: true });
+
+  document.addEventListener('touchmove', function (e) {
+    if (e.touches.length === 1) {
+      var dx = e.touches[0].clientX - touchStartX;
+      var dy = e.touches[0].clientY - touchStartY;
+      if (dx * dx + dy * dy > 144) touchMoved = true;
+    } else {
+      touchMoved = true;
+    }
+    if (hasBubble) {
+      var sel = window.getSelection();
+      if (!sel || sel.isCollapsed || !sel.toString().trim()) sendDismiss();
+    }
+  }, { passive: true });
+
+  document.addEventListener('touchend', function (e) {
+    if (e.changedTouches.length !== 1 || e.touches.length > 0) return;
+    if (touchMoved) { lastTapTime = 0; return; }
+    var t = e.changedTouches[0];
+    var now = Date.now();
+    var dx = t.clientX - lastTapX;
+    var dy = t.clientY - lastTapY;
+    if (lastTapTime && now - lastTapTime < DOUBLE_TAP_MS && dx * dx + dy * dy < 576) {
+      lastTapTime = 0;
+      var el = textElement(e.target);
+      if (insideText(el) && selectWordAt(t.clientX, t.clientY)) {
+        scheduleSelection(20);
+      }
+    } else {
+      lastTapTime = now;
+      lastTapX = t.clientX;
+      lastTapY = t.clientY;
+    }
+  }, { passive: true });
+
+  document.addEventListener('mousedown', function (e) {
+    if (e.button !== 0 || !hasBubble) return;
+    var el = textElement(e.target);
+    if (!insideText(el)) sendDismiss();
+  });
+
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' && hasBubble) sendDismiss();
+  });
+
+  window.addEventListener('scroll', function () {
+    if (hasBubble && Math.abs(window.scrollY - armScrollY) > 24) {
+      sendDismiss();
+    }
+  }, { passive: true });
+})();
+await new Promise(function () {});
+"#;
+
+fn dismiss_selection(mut ui: Signal<SelectionUi, SyncStorage>) {
+    let mut u = ui.write();
+    if u.bubble.is_none() {
+        return;
+    }
+    u.generation = u.generation.wrapping_add(1);
+    u.bubble = None;
+}
+
+fn handle_selection(
+    text: String,
+    rect: selection::SelectionRect,
+    mut ui: Signal<SelectionUi, SyncStorage>,
+) {
+    let normalized = selection::normalize_selection(&text);
+    let capped = selection::truncate_selection(&normalized, selection::MAX_SELECTION_CHARS);
+    if capped.is_empty() {
+        return;
+    }
+    {
+        let u = ui.read();
+        if let Some(b) = &u.bubble {
+            if b.text == capped && !matches!(b.content, SelBubbleContent::Error(_)) {
+                return;
+            }
         }
     }
-    (english.to_string(), "ltr")
+    let placement = selection::bubble_placement(&rect, capped.chars().count());
+    let cached = selection::cached_translation(&capped);
+    let is_cached = cached.is_some();
+    let generation = {
+        let mut u = ui.write();
+        u.generation = u.generation.wrapping_add(1);
+        let content = match cached {
+            Some(t) => SelBubbleContent::Done(t),
+            None => SelBubbleContent::Loading,
+        };
+        u.bubble = Some(SelBubble {
+            text: capped.clone(),
+            placement,
+            content,
+        });
+        u.generation
+    };
+    if is_cached {
+        return;
+    }
+    std::thread::spawn(move || {
+        let res = selection::translate_selection(&capped);
+        let mut u = ui.write();
+        if !selection::selection_result_is_current(u.generation, generation) {
+            return;
+        }
+        let Some(b) = u.bubble.as_mut() else {
+            return;
+        };
+        if b.text != capped {
+            return;
+        }
+        b.content = match res {
+            Ok(t) => SelBubbleContent::Done(t),
+            Err(e) => SelBubbleContent::Error(e),
+        };
+    });
+}
+
+/// Listen for selection and dismissal messages from the page script.
+fn install_selection_bridge(ui: Signal<SelectionUi, SyncStorage>) {
+    spawn(async move {
+        let mut eval = document::eval(SELECTION_JS);
+        while let Ok(msg) = eval.recv::<serde_json::Value>().await {
+            let kind = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            match kind {
+                "select" => {
+                    let text = msg
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let num = |k: &str| msg.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let rect = selection::SelectionRect {
+                        left: num("left"),
+                        top: num("top"),
+                        right: num("right"),
+                        bottom: num("bottom"),
+                        vw: num("vw"),
+                        vh: num("vh"),
+                    };
+                    handle_selection(text, rect, ui);
+                }
+                "dismiss" => dismiss_selection(ui),
+                _ => {}
+            }
+        }
+    });
+}
+
+fn selection_bubble(b: SelBubble) -> Element {
+    let p = b.placement;
+    let class = match p.side {
+        selection::BubbleSide::Above => "sel-bubble sel-above",
+        selection::BubbleSide::Below => "sel-bubble sel-below",
+    };
+    let style = match p.side {
+        selection::BubbleSide::Above => format!(
+            "left:{}px;bottom:{}px;max-width:{}px;--arrow-x:{}px;",
+            p.left, p.edge, p.max_width, p.arrow_x
+        ),
+        selection::BubbleSide::Below => format!(
+            "left:{}px;top:{}px;max-width:{}px;--arrow-x:{}px;",
+            p.left, p.edge, p.max_width, p.arrow_x
+        ),
+    };
+    match b.content {
+        SelBubbleContent::Loading => rsx! {
+            div { class: "{class}", style: "{style}", role: "status", "..." }
+        },
+        SelBubbleContent::Error(e) => rsx! {
+            div { class: "{class} sel-error", style: "{style}", role: "status", "{e}" }
+        },
+        SelBubbleContent::Done(t) => rsx! {
+            div {
+                class: "{class}",
+                style: "{style}",
+                dir: "rtl",
+                lang: "ar",
+                "{t}"
+            }
+        },
+    }
 }
 
 // ---------- Screens ----------
@@ -608,6 +1109,7 @@ fn lead_story(
 ) -> Element {
     let id = card.id;
     let image = card.image.clone();
+    let why = card.why.clone();
     let hk = format!("a{}:h", card.id);
     let dk = format!("a{}:d", card.id);
     let (title, hdir) = block_text(&hk, &card.title, &tr);
@@ -616,7 +1118,12 @@ fn lead_story(
         article {
             class: "lead tappable",
             onclick: move |_| open_article(id, trail, reader_sig),
-            div { class: "kicker", "{card.section}" }
+            div { class: "kicker",
+                "{card.section}"
+                if let Some(w) = why {
+                    span { class: "why", " · {w}" }
+                }
+            }
             h2 {
                 class: "lead-headline",
                 "data-tblock": "{hk}",
@@ -655,6 +1162,7 @@ fn brief_story(
     let id = card.id;
     // Home cards carry images on desktop only.
     let image = card.image.clone();
+    let why = card.why.clone();
     let hk = format!("a{}:h", card.id);
     let dk = format!("a{}:d", card.id);
     let (title, hdir) = block_text(&hk, &card.title, &tr);
@@ -671,7 +1179,12 @@ fn brief_story(
                     figcaption { class: "photo-credit", "Photo: {card.source}" }
                 }
             }
-            div { class: "kicker", "{card.section}" }
+            div { class: "kicker",
+                "{card.section}"
+                if let Some(w) = why {
+                    span { class: "why", " · {w}" }
+                }
+            }
             h3 {
                 class: "brief-headline",
                 "data-tblock": "{hk}",
@@ -728,6 +1241,7 @@ fn section_page(
     let (open, busy, text, err) = summary_view(&summaries(), &key);
     let key_btn = key.clone();
     let section_id = sec.section_id;
+    let brief_tkey = format!("brief:section:{section_id}");
     // Only the desktop Saved page has a negative id.
     let is_saved = section_id < 0;
     rsx! {
@@ -747,7 +1261,7 @@ fn section_page(
                     }
                 }
             }
-            {brief_box(open, busy, text, err, "")}
+            {brief_box(open, busy, text, err, "", &brief_tkey, tr.clone())}
             if sec.loading && sec.cards.is_empty() {
                 div { class: "loading", "Loading stories…" }
             } else if sec.cards.is_empty() {
@@ -759,6 +1273,35 @@ fn section_page(
                     for card in sec.cards.clone() {
                         {brief_story(card, trail, reader_sig, tr.clone())}
                     }
+                }
+            }
+        }
+    }
+}
+
+fn related_story(
+    card: Card,
+    trail: Signal<Vec<Screen>>,
+    reader_sig: Signal<ReaderData, SyncStorage>,
+) -> Element {
+    let id = card.id;
+    let title = card.title.clone();
+    let source = card.source.clone();
+    let image = card.image.clone();
+    rsx! {
+        li { class: "related-item",
+            button {
+                class: "related-row",
+                r#type: "button",
+                onclick: move |_| open_article(id, trail, reader_sig),
+                if let Some(src) = image {
+                    div { class: "related-thumb",
+                        img { src: "{src}", alt: "{title}", decoding: "async" }
+                    }
+                }
+                div { class: "related-text",
+                    h4 { class: "related-headline", "{title}" }
+                    div { class: "related-meta", "{source}" }
                 }
             }
         }
@@ -788,9 +1331,11 @@ fn reader_page(
         "Full text is not available. Open the original page.".to_string()
     });
     let extra_note = rd.note.clone();
+    let related = rd.related.clone();
 
     let hk = format!("a{}:h", a.id);
     let dk = format!("a{}:d", a.id);
+    let sum_tkey = format!("a{}:s", a.id);
     let (title, hdir) = block_text(&hk, &a.title, &tr);
     let (excerpt, edir) = block_text(&dk, &a.excerpt, &tr);
     let mut paras: Vec<(String, String, &'static str)> = Vec::new();
@@ -807,76 +1352,88 @@ fn reader_page(
     rsx! {
         main { class: "reader",
             if let Some(img) = a.image.clone() {
-                figure { class: "hero-figure",
+                figure { class: "hero-figure reader-hero",
                     div { class: "hero-frame",
                         img { src: "{img}", alt: "{a.title}", decoding: "async" }
                     }
                     figcaption { class: "photo-credit", "Photo: {a.source}" }
                 }
             }
-            div { class: "kicker", "{a.section}" }
-            h2 {
-                class: "reader-headline",
-                "data-tblock": "{hk}",
-                dir: "{hdir}",
-                lang: if hdir == "rtl" { "ar" } else { "en" },
-                "{title}"
-            }
-            div { class: "reader-byline", "{byline_line}" }
-            {brief_box(sum_open, sum_busy, sum_text, sum_err, "reader-summary")}
-            if rd.loading {
-                div { class: "loading", "Opening article…" }
-            } else if has_text {
-                div { class: "reader-body", lang: "en",
-                    for (pk, pt, pd) in paras {
-                        p {
-                            "data-tblock": "{pk}",
-                            dir: "{pd}",
-                            lang: if pd == "rtl" { "ar" } else { "en" },
-                            "{pt}"
+            div { class: "reader-main",
+                div { class: "kicker", "{a.section}" }
+                h2 {
+                    class: "reader-headline",
+                    "data-tblock": "{hk}",
+                    dir: "{hdir}",
+                    lang: if hdir == "rtl" { "ar" } else { "en" },
+                    "{title}"
+                }
+                div { class: "reader-byline", "{byline_line}" }
+                {brief_box(sum_open, sum_busy, sum_text, sum_err, "reader-summary", &sum_tkey, tr.clone())}
+                if rd.loading {
+                    div { class: "loading", "Opening article…" }
+                } else if has_text {
+                    div { class: "reader-body", lang: "en",
+                        for (pk, pt, pd) in paras {
+                            p {
+                                "data-tblock": "{pk}",
+                                dir: "{pd}",
+                                lang: if pd == "rtl" { "ar" } else { "en" },
+                                "{pt}"
+                            }
                         }
                     }
+                    if let Some(n) = extra_note {
+                        div { class: "notice reader-note", "{n}" }
+                    }
+                } else {
+                    if !a.excerpt.is_empty() {
+                        p {
+                            class: "deck reader-excerpt",
+                            "data-tblock": "{dk}",
+                            dir: "{edir}",
+                            lang: if edir == "rtl" { "ar" } else { "en" },
+                            "{excerpt}"
+                        }
+                    }
+                    div { class: "notice reader-note", "{note}" }
                 }
-                if let Some(n) = extra_note {
-                    div { class: "notice reader-note", "{n}" }
-                }
-            } else {
-                if !a.excerpt.is_empty() {
-                    p {
-                        class: "deck reader-excerpt",
-                        "data-tblock": "{dk}",
-                        dir: "{edir}",
-                        lang: if edir == "rtl" { "ar" } else { "en" },
-                        "{excerpt}"
+                div { class: "reader-actions",
+                    button {
+                        class: "action-btn",
+                        r#type: "button",
+                        onclick: move |_| toggle_save(a_id, reader_sig),
+                        if a.saved { "Saved" } else { "Save" }
+                    }
+                    button {
+                        class: "action-btn",
+                        r#type: "button",
+                        onclick: move |_| not_interested(a_id, trail, home, section),
+                        "Not interested"
+                    }
+                    button {
+                        class: "action-btn",
+                        r#type: "button",
+                        disabled: sum_busy,
+                        onclick: move |_| toggle_brief(sum_key_btn.clone(), summaries, BriefJob::Reader(a_id)),
+                        if sum_open { "Hide summary" } else { "Summarize" }
+                    }
+                    button {
+                        class: "action-btn",
+                        r#type: "button",
+                        onclick: move |_| reader::open_url(&url),
+                        "Open original"
                     }
                 }
-                div { class: "notice reader-note", "{note}" }
             }
-            div { class: "reader-actions",
-                button {
-                    class: "action-btn",
-                    r#type: "button",
-                    onclick: move |_| toggle_save(a_id, reader_sig),
-                    if a.saved { "Saved" } else { "Save" }
-                }
-                button {
-                    class: "action-btn",
-                    r#type: "button",
-                    onclick: move |_| not_interested(a_id, trail, home, section),
-                    "Not interested"
-                }
-                button {
-                    class: "action-btn",
-                    r#type: "button",
-                    disabled: sum_busy,
-                    onclick: move |_| toggle_brief(sum_key_btn.clone(), summaries, BriefJob::Reader(a_id)),
-                    if sum_open { "Hide summary" } else { "Summarize" }
-                }
-                button {
-                    class: "action-btn",
-                    r#type: "button",
-                    onclick: move |_| reader::open_url(&url),
-                    "Open original"
+            if !related.is_empty() {
+                aside { class: "reader-side reader-related",
+                    h3 { class: "related-title", "Related Stories" }
+                    ul { class: "related-list",
+                        for card in related {
+                            {related_story(card, trail, reader_sig)}
+                        }
+                    }
                 }
             }
         }
@@ -1132,7 +1689,7 @@ fn SettingsScreen() -> Element {
 
 #[component]
 fn App() -> Element {
-    let (initial_theme, saved_theme) = load_theme();
+    let (initial_theme, saved_theme) = use_hook(load_theme);
     let mut theme = use_signal(move || initial_theme);
     use_context_provider(|| theme);
     let mut theme_saved = use_signal(move || saved_theme);
@@ -1140,11 +1697,21 @@ fn App() -> Element {
     let section = use_signal_sync(|| SectionData::loading(0, String::new()));
     let reader_sig = use_signal_sync(ReaderData::empty);
     let translate_ui = use_signal_sync(TranslateUi::default);
+    let selection_ui = use_signal_sync(SelectionUi::default);
     let summaries = use_signal_sync(SummaryUi::default);
     let trail = use_signal(|| vec![Screen::Home]);
-    use_hook(move || start_worker(home));
+    use_hook(move || {
+        platform::diag("startup: stage=app_mount");
+        bootstrap(home);
+        let elapsed = START
+            .get()
+            .map(|s| s.elapsed().as_millis())
+            .unwrap_or(0);
+        platform::diag(&format!("timing: first_render_ms={elapsed}"));
+    });
     use_hook(move || install_back_listener(trail, home, section));
     use_hook(move || install_translate_bridge(translate_ui));
+    use_hook(move || install_selection_bridge(selection_ui));
     // On first launch (no saved override), follow the system appearance.
     use_hook(move || {
         if !theme_saved() {
@@ -1176,19 +1743,13 @@ fn App() -> Element {
     use_effect(move || {
         let _ = trail.read();
         reset_translate(translate_ui);
+        dismiss_selection(selection_ui);
     });
 
     // Desktop: focus the web view; Android: no-op.
     use_hook(|| platform::focus_webview());
 
     let desktop_css = platform::desktop_css();
-
-    let font_css = format!(
-        "@font-face {{ font-family: 'UnifrakturMaguntia'; src: url('{FONT_MASTHEAD}') format('truetype'); font-weight: 400; font-style: normal; font-display: swap; }}\n\
-         @font-face {{ font-family: 'Playfair Display'; src: url('{FONT_HEADLINE}') format('truetype'); font-weight: 400 900; font-style: normal; font-display: swap; }}\n\
-         @font-face {{ font-family: 'STIX Two Text'; src: url('{FONT_TEXT}') format('truetype'); font-weight: 400; font-style: normal; font-display: swap; }}\n\
-         @font-face {{ font-family: 'STIX Two Text'; src: url('{FONT_TEXT_SEMIBOLD}') format('truetype'); font-weight: 600; font-style: normal; font-display: swap; }}"
-    );
 
     let screen = trail.read().last().cloned().unwrap_or(Screen::Home);
     let is_home = screen == Screen::Home;
@@ -1197,6 +1758,7 @@ fn App() -> Element {
     let sec_data = section();
     let rd = reader_sig();
     let tr = translate_ui();
+    let sel_bubble = selection_ui().bubble;
     let sums = summaries();
     let current_theme = theme();
     let theme_attr = match current_theme {
@@ -1229,14 +1791,18 @@ fn App() -> Element {
     let (brief_open, brief_busy, brief_text, brief_err) = summary_view(&sums, "home");
     let tr_on = tr.active;
     let tr_busy = tr.busy;
+    let tr_screen = screen.clone();
+    let tr_home = home_data.clone();
+    let tr_sec = sec_data.clone();
+    let tr_rd = rd.clone();
+    let tr_sums = sums.clone();
 
     rsx! {
         document::Title { "Lately" }
         document::Meta {
             name: "viewport",
-            content: "width=device-width, initial-scale=1.0, viewport-fit=cover",
+            content: "width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content",
         }
-        style { dangerous_inner_html: "{font_css}" }
         if !desktop_css.is_empty() {
             style { dangerous_inner_html: "{desktop_css}" }
         }
@@ -1320,7 +1886,7 @@ fn App() -> Element {
                                         if brief_open { "Hide brief" } else { "Brief" }
                                     }
                                 }
-                                {brief_box(brief_open, brief_busy, brief_text, brief_err, "")}
+                                {brief_box(brief_open, brief_busy, brief_text, brief_err, "", "brief:home", tr.clone())}
 
                                 if let Some(lead) = home_data.lead.clone() {
                                     {lead_story(lead, trail, reader_sig, tr.clone())}
@@ -1396,6 +1962,10 @@ fn App() -> Element {
                 }
             }
 
+            if let Some(b) = sel_bubble {
+                {selection_bubble(b)}
+            }
+
             if show_translate {
                 div { class: "tr-wrap",
                     if let Some(err) = tr.error.clone() {
@@ -1405,7 +1975,16 @@ fn App() -> Element {
                         class: if tr_on { "tr-btn tr-on" } else { "tr-btn" },
                         r#type: "button",
                         aria_label: "Translate the visible text to Arabic",
-                        onclick: move |_| translate_toggle(translate_ui),
+                        onclick: move |_| {
+                            translate_toggle(
+                                translate_ui,
+                                tr_screen.clone(),
+                                tr_home.clone(),
+                                tr_sec.clone(),
+                                tr_rd.clone(),
+                                tr_sums.clone(),
+                            )
+                        },
                         if tr_busy { "…" } else { "AR" }
                     }
                 }

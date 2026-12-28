@@ -73,7 +73,9 @@ CREATE TABLE IF NOT EXISTS articles (
     image_tried INTEGER NOT NULL DEFAULT 0,
     score REAL NOT NULL DEFAULT 0,
     read INTEGER NOT NULL DEFAULT 0,
-    saved INTEGER NOT NULL DEFAULT 0
+    saved INTEGER NOT NULL DEFAULT 0,
+    date_unverified INTEGER NOT NULL DEFAULT 0,
+    date_checked INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_articles_published ON articles(published_at);
 CREATE INDEX IF NOT EXISTS idx_articles_url ON articles(url);
@@ -96,6 +98,12 @@ CREATE TABLE IF NOT EXISTS summaries (
     key TEXT PRIMARY KEY,
     text TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS source_status (
+    source_id INTEGER PRIMARY KEY,
+    last_attempt INTEGER NOT NULL DEFAULT 0,
+    last_success INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT ''
+);
 ";
 
 static DB: OnceLock<Mutex<Connection>> = OnceLock::new();
@@ -111,14 +119,7 @@ fn es(e: rusqlite::Error) -> String {
     e.to_string()
 }
 
-pub fn init(db_path: &Path) -> Result<(), String> {
-    if DB.get().is_some() {
-        return Ok(());
-    }
-    if let Some(parent) = db_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let conn = Connection::open(db_path).map_err(es)?;
+fn apply_migrations(conn: &Connection) -> Result<(), String> {
     conn.execute_batch("PRAGMA foreign_keys = ON;").map_err(es)?;
     conn.execute_batch(SCHEMA).map_err(es)?;
     // Migrations for databases created by older versions. Ignore "duplicate column".
@@ -128,9 +129,113 @@ pub fn init(db_path: &Path) -> Result<(), String> {
         "ALTER TABLE articles ADD COLUMN score_source TEXT NOT NULL DEFAULT ''",
         [],
     );
+    let _ = conn.execute(
+        "ALTER TABLE articles ADD COLUMN canonical_url TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE articles ADD COLUMN date_unverified INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE articles ADD COLUMN date_checked INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_articles_canonical ON articles(canonical_url)",
+        [],
+    );
+    migrate_settings(conn);
+    Ok(())
+}
+
+pub fn init(db_path: &Path) -> Result<(), String> {
+    if DB.get().is_some() {
+        return Ok(());
+    }
+    if let Some(parent) = db_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let conn = Connection::open(db_path).map_err(es)?;
+    apply_migrations(&conn)?;
     seed(&conn)?;
     let _ = DB.set(Mutex::new(conn));
     Ok(())
+}
+
+/// One-time, backward-compatible move of the single legacy API key to the
+/// provider that was selected when the old settings were saved. Legacy rows
+/// are never deleted. If the old provider cannot be determined, the key stays
+/// as an unassigned legacy credential and the user is asked to assign it.
+pub(crate) fn migrate_settings(conn: &Connection) {
+    if meta_get(conn, "settings_schema_version")
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("2")
+    {
+        return;
+    }
+    let legacy_key = setting_get(conn, "ai_api_key")
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if !legacy_key.is_empty() {
+        let preset = setting_get(conn, "ai_preset")
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let known = crate::ai::PRESETS.iter().any(|p| p.id == preset);
+        if known {
+            let key_name = format!("ai_provider.{preset}.api_key");
+            let existing = setting_get(conn, &key_name)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            if existing.trim().is_empty() {
+                let _ = setting_set(conn, &key_name, &legacy_key);
+            }
+            if let Ok(Some(base)) = setting_get(conn, "ai_base_url") {
+                let base = base.trim();
+                let base_name = format!("ai_provider.{preset}.base_url");
+                let existing = setting_get(conn, &base_name)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                if !base.is_empty() && existing.trim().is_empty() {
+                    let _ = setting_set(conn, &base_name, base);
+                }
+            }
+            if let Ok(Some(model)) = setting_get(conn, "ai_model") {
+                let model = model.trim();
+                let model_name = format!("ai_provider.{preset}.model");
+                let existing = setting_get(conn, &model_name)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                if !model.is_empty() && existing.trim().is_empty() {
+                    let _ = setting_set(conn, &model_name, model);
+                }
+            }
+        } else {
+            // Provider is not known: keep the key as unassigned, never drop it.
+            let _ = meta_set(conn, "legacy_key_unassigned", "1");
+        }
+    }
+    let _ = meta_set(conn, "settings_schema_version", "2");
+}
+
+#[cfg(test)]
+/// In-memory database with the full schema for unit tests.
+pub fn memory_conn() -> Connection {
+    let conn = Connection::open_in_memory().expect("open memory database");
+    apply_migrations(&conn).expect("migrate memory database");
+    seed(&conn).expect("seed memory database");
+    conn
 }
 
 pub fn with_conn<T>(f: impl FnOnce(&mut Connection) -> Result<T, String>) -> Result<T, String> {
@@ -233,6 +338,7 @@ pub fn meta_set(conn: &Connection, key: &str, value: &str) -> Result<(), String>
 
 pub struct NewArticle {
     pub url: String,
+    pub canonical_url: String,
     pub dedupe_key: String,
     pub title: String,
     pub excerpt: String,
@@ -241,6 +347,9 @@ pub struct NewArticle {
     pub section_id: i64,
     pub published_at: i64,
     pub image_url: Option<String>,
+    /// True when the feed date is missing. The article stays hidden from
+    /// Home and New counts until a page date verifies it.
+    pub date_unverified: bool,
 }
 
 fn find_id(conn: &Connection, column: &str, value: &str) -> Result<Option<i64>, String> {
@@ -256,6 +365,9 @@ fn find_id(conn: &Connection, column: &str, value: &str) -> Result<Option<i64>, 
 /// Insert an article, or merge it into an existing copy of the same story.
 pub fn insert_article(conn: &Connection, a: &NewArticle) -> Result<i64, String> {
     let mut existing = find_id(conn, "url", &a.url)?;
+    if existing.is_none() && !a.canonical_url.is_empty() {
+        existing = find_id(conn, "canonical_url", &a.canonical_url)?;
+    }
     if existing.is_none() {
         existing = find_id(conn, "dedupe_key", &a.dedupe_key)?;
     }
@@ -264,6 +376,12 @@ pub fn insert_article(conn: &Connection, a: &NewArticle) -> Result<i64, String> 
             "INSERT OR IGNORE INTO article_sources (article_id, source_id) VALUES (?1, ?2)",
             params![id, a.source_id],
         );
+        if !a.canonical_url.is_empty() {
+            let _ = conn.execute(
+                "UPDATE articles SET canonical_url = ?1 WHERE id = ?2 AND canonical_url = ''",
+                params![a.canonical_url, id],
+            );
+        }
         if let Some(img) = &a.image_url {
             let _ = conn.execute(
                 "UPDATE articles SET image_url = ?1 WHERE id = ?2 AND (image_url IS NULL OR image_url = '')",
@@ -276,13 +394,20 @@ pub fn insert_article(conn: &Connection, a: &NewArticle) -> Result<i64, String> 
                 params![a.excerpt, id],
             );
         }
+        if !a.date_unverified {
+            let _ = conn.execute(
+                "UPDATE articles SET published_at = ?1, date_unverified = 0 WHERE id = ?2 AND date_unverified = 1",
+                params![a.published_at, id],
+            );
+        }
         return Ok(id);
     }
     conn.execute(
-        "INSERT INTO articles (url, dedupe_key, title, excerpt, source_name, section_id, published_at, fetched_at, image_url)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO articles (url, canonical_url, dedupe_key, title, excerpt, source_name, section_id, published_at, fetched_at, image_url, date_unverified)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             a.url,
+            a.canonical_url,
             a.dedupe_key,
             a.title,
             a.excerpt,
@@ -290,7 +415,8 @@ pub fn insert_article(conn: &Connection, a: &NewArticle) -> Result<i64, String> 
             a.section_id,
             a.published_at,
             now(),
-            a.image_url
+            a.image_url,
+            if a.date_unverified { 1i64 } else { 0i64 }
         ],
     )
     .map_err(es)?;
@@ -301,6 +427,27 @@ pub fn insert_article(conn: &Connection, a: &NewArticle) -> Result<i64, String> 
     )
     .map_err(es)?;
     Ok(id)
+}
+
+/// Record the result of fetching one source, so a failed source never looks fresh.
+pub fn source_status_set(
+    conn: &Connection,
+    source_id: i64,
+    ok: bool,
+    error_category: &str,
+    ts: i64,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO source_status (source_id, last_attempt, last_success, last_error)
+         VALUES (?1, ?2, CASE WHEN ?3 THEN ?2 ELSE 0 END, ?4)
+         ON CONFLICT(source_id) DO UPDATE SET
+           last_attempt = excluded.last_attempt,
+           last_success = CASE WHEN ?3 THEN excluded.last_attempt ELSE source_status.last_success END,
+           last_error = excluded.last_error",
+        params![source_id, ts, if ok { 1i64 } else { 0i64 }, error_category],
+    )
+    .map_err(es)?;
+    Ok(())
 }
 
 pub struct ArticleRow {
@@ -340,7 +487,7 @@ pub fn unread_articles(conn: &Connection, min_published: i64) -> Result<Vec<Arti
             "SELECT a.id, a.title, a.excerpt, a.source_name, a.section_id, a.published_at, a.image_path, a.score,
                     (SELECT COUNT(*) FROM article_sources x WHERE x.article_id = a.id)
              FROM articles a
-             WHERE a.read = 0 AND a.published_at >= ?1
+             WHERE a.read = 0 AND a.date_unverified = 0 AND a.published_at >= ?1
              ORDER BY a.published_at DESC",
         )
         .map_err(es)?;
@@ -369,7 +516,7 @@ pub fn unread_articles(conn: &Connection, min_published: i64) -> Result<Vec<Arti
 
 pub fn count_new(conn: &Connection, since: i64) -> Result<i64, String> {
     let mut stmt = conn
-        .prepare("SELECT COUNT(*) FROM articles WHERE published_at > ?1")
+        .prepare("SELECT COUNT(*) FROM articles WHERE published_at > ?1 AND date_unverified = 0")
         .map_err(es)?;
     let mut rows = stmt.query(params![since]).map_err(es)?;
     match rows.next().map_err(es)? {
@@ -384,7 +531,7 @@ pub fn unread_counts(conn: &Connection, min_published: i64) -> Result<Vec<(i64, 
             "SELECT s.id, s.name, COUNT(a.id)
              FROM sections s
              LEFT JOIN articles a
-               ON a.section_id = s.id AND a.read = 0 AND a.published_at >= ?1
+               ON a.section_id = s.id AND a.read = 0 AND a.date_unverified = 0 AND a.published_at >= ?1
              GROUP BY s.id
              ORDER BY s.position, s.id",
         )
@@ -416,7 +563,7 @@ pub fn section_articles(
             "SELECT a.id, a.title, a.excerpt, a.source_name, a.section_id, a.published_at, a.image_path, a.score,
                     (SELECT COUNT(*) FROM article_sources x WHERE x.article_id = a.id)
              FROM articles a
-             WHERE a.read = 0 AND a.published_at >= ?1 AND a.section_id = ?2
+             WHERE a.read = 0 AND a.date_unverified = 0 AND a.published_at >= ?1 AND a.section_id = ?2
              ORDER BY a.published_at DESC",
         )
         .map_err(es)?;
@@ -441,6 +588,44 @@ pub fn section_articles(
         out.push(r.map_err(es)?);
     }
     Ok(out)
+}
+
+/// Related stories for an article: same section first, then other sections,
+/// by relevance and recency. The article itself is excluded.
+pub fn related_articles(
+    conn: &Connection,
+    article_id: i64,
+    section_id: i64,
+    min_published: i64,
+    limit: i64,
+) -> Result<Vec<ArticleRow>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT a.id, a.title, a.excerpt, a.source_name, a.section_id, a.published_at, a.image_path, a.score,
+                    (SELECT COUNT(*) FROM article_sources x WHERE x.article_id = a.id), s.name
+             FROM articles a JOIN sections s ON s.id = a.section_id
+             WHERE a.id != ?1 AND a.date_unverified = 0 AND a.published_at >= ?2
+             ORDER BY CASE WHEN a.section_id = ?3 THEN 0 ELSE 1 END, a.score DESC, a.published_at DESC
+             LIMIT ?4",
+        )
+        .map_err(es)?;
+    let rows = stmt
+        .query_map(params![article_id, min_published, section_id, limit], |r| {
+            Ok(ArticleRow {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                excerpt: r.get(2)?,
+                source_name: r.get(3)?,
+                section_id: r.get(4)?,
+                published_at: r.get(5)?,
+                image_path: r.get(6)?,
+                score: r.get(7)?,
+                source_count: r.get(8)?,
+                section_name: r.get(9)?,
+            })
+        })
+        .map_err(es)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(es)
 }
 
 /// Saved articles, newest first (desktop Saved page).
@@ -476,6 +661,7 @@ pub struct ArticleFull {
     pub title: String,
     pub excerpt: String,
     pub source_name: String,
+    pub section_id: i64,
     pub section_name: String,
     pub published_at: i64,
     pub content: Option<String>,
@@ -487,7 +673,7 @@ pub struct ArticleFull {
 pub fn article_full(conn: &Connection, id: i64) -> Result<Option<ArticleFull>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT a.id, a.url, a.title, a.excerpt, a.source_name, s.name, a.published_at, a.content, a.byline, a.saved, a.image_path
+            "SELECT a.id, a.url, a.title, a.excerpt, a.source_name, a.section_id, s.name, a.published_at, a.content, a.byline, a.saved, a.image_path
              FROM articles a JOIN sections s ON s.id = a.section_id
              WHERE a.id = ?1",
         )
@@ -500,12 +686,13 @@ pub fn article_full(conn: &Connection, id: i64) -> Result<Option<ArticleFull>, S
             title: r.get(2).map_err(es)?,
             excerpt: r.get(3).map_err(es)?,
             source_name: r.get(4).map_err(es)?,
-            section_name: r.get(5).map_err(es)?,
-            published_at: r.get(6).map_err(es)?,
-            content: r.get(7).map_err(es)?,
-            byline: r.get(8).map_err(es)?,
-            saved: r.get::<_, i64>(9).map_err(es)? != 0,
-            image_path: r.get(10).map_err(es)?,
+            section_id: r.get(5).map_err(es)?,
+            section_name: r.get(6).map_err(es)?,
+            published_at: r.get(7).map_err(es)?,
+            content: r.get(8).map_err(es)?,
+            byline: r.get(9).map_err(es)?,
+            saved: r.get::<_, i64>(10).map_err(es)? != 0,
+            image_path: r.get(11).map_err(es)?,
         })),
         None => Ok(None),
     }
@@ -540,16 +727,55 @@ pub fn save_content(
     Ok(())
 }
 
-/// (article url, image url from the feed) when the article still needs an image.
-pub fn image_job(conn: &Connection, id: i64) -> Result<Option<(String, Option<String>)>, String> {
+/// (url, feed image hint, needs_image, needs_date_check) for a page job.
+/// A job runs when the article still needs an image or its page date was
+/// never checked.
+pub fn page_job(
+    conn: &Connection,
+    id: i64,
+) -> Result<Option<(String, Option<String>, bool, bool)>, String> {
     let mut stmt = conn
-        .prepare("SELECT url, image_url FROM articles WHERE id = ?1 AND image_path IS NULL AND image_tried = 0")
+        .prepare(
+            "SELECT url, image_url,
+                    CASE WHEN image_path IS NULL AND image_tried = 0 THEN 1 ELSE 0 END,
+                    CASE WHEN date_checked = 0 THEN 1 ELSE 0 END
+             FROM articles WHERE id = ?1",
+        )
         .map_err(es)?;
     let mut rows = stmt.query(params![id]).map_err(es)?;
     match rows.next().map_err(es)? {
-        Some(row) => Ok(Some((row.get(0).map_err(es)?, row.get(1).map_err(es)?))),
+        Some(row) => {
+            let url: String = row.get(0).map_err(es)?;
+            let hint: Option<String> = row.get(1).map_err(es)?;
+            let needs_image = row.get::<_, i64>(2).map_err(es)? != 0;
+            let needs_date = row.get::<_, i64>(3).map_err(es)? != 0;
+            if !needs_image && !needs_date {
+                return Ok(None);
+            }
+            Ok(Some((url, hint, needs_image, needs_date)))
+        }
         None => Ok(None),
     }
+}
+
+/// Store a real page publication date. This always marks the article as
+/// verified and checked, so an old date hides it from Home and New.
+pub fn set_published_verified(conn: &Connection, id: i64, published_at: i64) -> Result<(), String> {
+    conn.execute(
+        "UPDATE articles SET published_at = ?1, date_unverified = 0, date_checked = 1 WHERE id = ?2",
+        params![published_at, id],
+    )
+    .map_err(es)?;
+    Ok(())
+}
+
+pub fn set_date_checked(conn: &Connection, id: i64) -> Result<(), String> {
+    conn.execute(
+        "UPDATE articles SET date_checked = 1 WHERE id = ?1",
+        params![id],
+    )
+    .map_err(es)?;
+    Ok(())
 }
 
 pub fn set_image(conn: &Connection, id: i64, filename: &str) -> Result<(), String> {
@@ -665,7 +891,39 @@ pub fn pending_score_articles(
         .prepare(
             "SELECT a.id, a.title, a.excerpt, s.name
              FROM articles a JOIN sections s ON s.id = a.section_id
-             WHERE a.read = 0 AND a.published_at >= ?1 AND a.score_source = ''
+             WHERE a.read = 0 AND a.date_unverified = 0 AND a.published_at >= ?1 AND a.score_source = ''
+             ORDER BY a.published_at DESC
+             LIMIT ?2",
+        )
+        .map_err(es)?;
+    let rows = stmt
+        .query_map(params![min_published, limit], |r| {
+            Ok(ScoreRow {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                excerpt: r.get(2)?,
+                section_name: r.get(3)?,
+            })
+        })
+        .map_err(es)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(es)?);
+    }
+    Ok(out)
+}
+
+/// Unread articles whose score can still be refined by AI.
+pub fn ai_score_candidates(
+    conn: &Connection,
+    min_published: i64,
+    limit: i64,
+) -> Result<Vec<ScoreRow>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT a.id, a.title, a.excerpt, s.name
+             FROM articles a JOIN sections s ON s.id = a.section_id
+             WHERE a.read = 0 AND a.date_unverified = 0 AND a.published_at >= ?1 AND a.score_source != 'ai'
              ORDER BY a.published_at DESC
              LIMIT ?2",
         )
@@ -716,7 +974,7 @@ pub fn new_articles_since(
     let mut stmt = conn
         .prepare(
             "SELECT title, excerpt FROM articles
-             WHERE published_at > ?1 AND read = 0 AND saved = 0
+             WHERE date_unverified = 0 AND published_at > ?1 AND read = 0 AND saved = 0
                AND (?2 IS NULL OR section_id = ?2)
              ORDER BY published_at DESC
              LIMIT ?3",

@@ -6,6 +6,27 @@ use super::{env_data_dir, BackEvent};
 use dioxus::prelude::*;
 use std::path::PathBuf;
 
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct Margins {
+    left: i32,
+    right: i32,
+    top: i32,
+    bottom: i32,
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: isize,
+        attr: u32,
+        pv: *const std::ffi::c_void,
+        size: u32,
+    ) -> i32;
+    fn DwmExtendFrameIntoClientArea(hwnd: isize, margins: *const Margins) -> i32;
+}
+
 /// How many Home stories show a photo on desktop.
 pub const HOME_IMAGES: usize = 10;
 /// How many article images desktop downloads per refresh.
@@ -24,7 +45,50 @@ pub fn open_url(url: &str) {
 /// Match the native window title bar to the active theme.
 /// `paper = true` means the Paper theme; `false` means Night.
 pub fn apply_system_bars(paper: bool) {
-    dioxus::desktop::window().set_theme(Some(window_theme(paper)));
+    let window = dioxus::desktop::window();
+    window.set_theme(Some(window_theme(paper)));
+    #[cfg(target_os = "windows")]
+    {
+        use dioxus::desktop::tao::platform::windows::WindowExtWindows;
+        apply_windows_titlebar(window.hwnd(), paper);
+    }
+}
+
+/// Set solid Windows caption colors and disable Mica/Acrylic backdrop.
+/// Uses DWM attributes directly; unsupported attributes on older Windows
+/// versions simply fail and keep the native solid frame.
+#[cfg(target_os = "windows")]
+fn apply_windows_titlebar(hwnd: isize, paper: bool) {
+    use std::ffi::c_void;
+    let set_u32 = |attr: u32, value: u32| unsafe {
+        DwmSetWindowAttribute(hwnd, attr, &value as *const u32 as *const c_void, 4);
+    };
+    // COLORREF is 0x00BBGGRR.
+    let (caption, text, border) = if paper {
+        (0x00A9_D1E3u32, 0x0017_1A1Bu32, 0x0017_1A1Bu32)
+    } else {
+        (0x0000_0000u32, 0x00DA_E4E8u32, 0x00DA_E4E8u32)
+    };
+    // Remove any extended glass frame, then request no system backdrop.
+    let margins = Margins {
+        left: 0,
+        right: 0,
+        top: 0,
+        bottom: 0,
+    };
+    unsafe {
+        DwmExtendFrameIntoClientArea(hwnd, &margins);
+    }
+    // DWMWA_SYSTEMBACKDROP_TYPE = 38, DWMSBT_NONE = 1 (Windows 11 22H2+).
+    set_u32(38, 1);
+    // DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (fallback 19 on older builds).
+    let dark = if paper { 0u32 } else { 1u32 };
+    set_u32(20, dark);
+    set_u32(19, dark);
+    // DWMWA_BORDER_COLOR = 34, DWMWA_CAPTION_COLOR = 35, DWMWA_TEXT_COLOR = 36.
+    set_u32(34, border);
+    set_u32(35, caption);
+    set_u32(36, text);
 }
 
 /// Native window theme for the Paper or Night theme.
@@ -82,17 +146,16 @@ pub fn back_event(value: serde_json::Value) -> Option<BackEvent> {
     }
 }
 
-/// Desktop measures the grid at the moment of the tap. Elements can be reused
-/// between screens and move on resize, so the observer's list may be stale.
+/// Desktop measures visible block keys at the moment of the tap. Text comes
+/// from Rust state, so a stale DOM observer can never cause an empty result.
 const VISIBLE_JS: &str = r#"
 (function () {
   var out = [];
   document.querySelectorAll('[data-tblock]').forEach(function (el) {
     var r = el.getBoundingClientRect();
     var shown = Math.min(r.bottom, window.innerHeight) - Math.max(r.top, 0);
-    var t = (el.textContent || '').trim();
-    if (t && r.height > 0 && shown / r.height >= 0.15) {
-      out.push({ key: el.getAttribute('data-tblock'), text: t });
+    if (r.height > 0 && shown / r.height >= 0.15) {
+      out.push(el.getAttribute('data-tblock'));
     }
   });
   window.__latelyArm = window.scrollY;

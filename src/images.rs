@@ -7,7 +7,7 @@ use std::io::Cursor;
 pub const MIN_WIDTH: u32 = 720;
 /// Largest cached hero width. Images larger than this are decoded down to it.
 /// Images are never upscaled.
-pub const MAX_WIDTH: u32 = 1600;
+pub const MAX_WIDTH: u32 = 800;
 pub const JPEG_QUALITY: u8 = 88;
 
 /// Decode an image and prepare a natural-color JPEG for display.
@@ -54,11 +54,11 @@ mod tests {
 
     #[test]
     fn keeps_natural_color_and_does_not_upscale() {
-        let src = png_of(1000, 500);
+        let src = png_of(800, 400);
         let out = prepare_jpeg(&src).unwrap().unwrap();
         let decoded = image::load_from_memory(&out).unwrap().to_rgb8();
-        assert_eq!(decoded.width(), 1000);
-        assert_eq!(decoded.height(), 500);
+        assert_eq!(decoded.width(), 800);
+        assert_eq!(decoded.height(), 400);
         // Natural color: blue channel stays far above red/green.
         let p = decoded.get_pixel(10, 10);
         assert!(p[2] > 150 && p[0] < 80);

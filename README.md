@@ -77,8 +77,10 @@ and Arabic translation.
 4. Copy the key. In Settings, tap **Paste** (or type the key).
 5. Tap **Test connection**. Then tap **Save**.
 
-The key is stored only on your device. It is never logged and never sent to
-any server except the provider you choose.
+Each provider keeps its own key, model and base URL. Keys are stored only on
+your device in the app's local SQLite database. They are not encrypted at
+rest. Keys are never logged and never sent to any server except the provider
+you choose for that key.
 
 ## Build
 

@@ -28,6 +28,32 @@ public static class LatelyIcons
         return bmp;
     }
 
+    // Draw an image at 90% centered on the same size canvas. The background
+    // stays the same size; the logo artwork inside it is smaller.
+    static Bitmap ScaleArtwork90(Bitmap src, bool keepBase)
+    {
+        int size = src.Width;
+        var bmp = new Bitmap(size, size, PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.SmoothingMode = SmoothingMode.HighQuality;
+            if (keepBase)
+            {
+                g.DrawImage(src, new Rectangle(0, 0, size, size));
+            }
+            else
+            {
+                g.Clear(Color.Transparent);
+            }
+            int inner = (int)Math.Round(size * 0.9);
+            int offset = (size - inner) / 2;
+            g.DrawImage(src, new Rectangle(offset, offset, inner, inner));
+        }
+        return bmp;
+    }
+
     // White logo on a transparent background, built from the white-on-black source.
     static Bitmap Foreground(Bitmap src)
     {
@@ -75,9 +101,9 @@ public static class LatelyIcons
                     Directory.CreateDirectory(dir);
                     int legacy = (int)Math.Round(48 * scale[k]);
                     int adaptive = (int)Math.Round(108 * scale[k]);
-                    using (var icon = Scale(src, legacy))
+                    using (var icon = ScaleArtwork90(Scale(src, legacy), true))
                         icon.Save(Path.Combine(dir, "ic_launcher.png"), ImageFormat.Png);
-                    using (var fgScaled = Scale(fg, adaptive))
+                    using (var fgScaled = ScaleArtwork90(Scale(fg, adaptive), false))
                         fgScaled.Save(Path.Combine(dir, "ic_launcher_foreground.png"), ImageFormat.Png);
                 }
             }

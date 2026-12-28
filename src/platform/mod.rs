@@ -3,7 +3,9 @@
 //! Shared app code lives outside this module. Each platform module exposes
 //! the same small interface, so shared code needs no OS `#[cfg]` blocks.
 
+use std::io::Write;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "android")]
 mod android;
@@ -57,4 +59,28 @@ pub(crate) fn env_data_dir() -> PathBuf {
 /// Folder for cached article images.
 pub fn image_cache_dir() -> PathBuf {
     data_dir().join("images")
+}
+
+/// Secret-safe diagnostic line. Writes to stderr, to the Android logcat buffer
+/// on Android, and appends to `diagnostics.log` in the app data folder.
+/// Never pass API keys, headers, or article text to this function.
+pub fn diag(msg: &str) {
+    eprintln!("[lately] {msg}");
+    #[cfg(target_os = "android")]
+    android::logcat(msg);
+    #[cfg(not(target_os = "android"))]
+    {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let dir = data_dir();
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("diagnostics.log"))
+        {
+            let _ = writeln!(f, "{ts} {msg}");
+        }
+    }
 }
