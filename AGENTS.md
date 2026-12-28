@@ -172,3 +172,23 @@ You investigate → implement → build → test Android → test Windows → fi
 I should not need to manually manage build environments or run compilation commands on my PC.
 
 Do not claim completion until the required tests have actually passed.
+
+## VERSIONING AND RELEASES
+
+Every release follows the rule in `RELEASING.md`, starting at `v0.11`:
+
+- Starting version: `v0.11` (`Cargo.toml`: `0.11.0`, a valid 3-part SemVer).
+- Small fix / patch: +0.01, for example `v0.11` -> `v0.12` (`0.12.0`).
+- Important / big update: +0.10, for example `v0.12` -> `v0.22` (`0.22.0`).
+- Huge update: +1.00, for example `v1.0` / `v1.00` (`1.0.0`).
+
+For every completed update:
+
+1. Bump `version` in `Cargo.toml` and `Cargo.lock` to `X.YY.0`.
+2. Commit and push to `main`.
+3. Create the matching `vX.YY` tag and push it.
+4. Confirm that the release workflow publishes both the Android APK and the
+   Windows ZIP to GitHub Releases.
+
+Release tags have two parts, but `Cargo.toml` has three. The updater reads a
+missing patch number as `.0`, so `v0.11` == `0.11.0` and `v0.12` > `v0.11`.

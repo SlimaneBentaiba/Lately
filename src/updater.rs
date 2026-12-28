@@ -105,7 +105,8 @@ impl Semver {
     }
 }
 
-/// Parse a version tag such as `v0.1.2`, `0.1`, or `1.2.3-beta.1`.
+/// Parse a version tag such as `v0.11`, `v0.1.2`, `0.1`, or `1.2.3-beta.1`.
+/// A missing patch number counts as `.0`, so `v0.11` is `(0, 11, 0)`.
 /// Returns `None` when the text is not a valid numeric version.
 pub fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
     parse_semver(text).map(|v| (v.major, v.minor, v.patch))
@@ -413,6 +414,68 @@ mod tests {
     }
 
     #[test]
+    fn two_part_release_tags_compare_with_three_part_versions() {
+        // Two-part tags like v0.11 mean 0.11.0. Cargo.toml has three parts.
+        assert_eq!(parse_version("v0.11"), Some((0, 11, 0)));
+        assert_eq!(parse_version("v0.12"), Some((0, 12, 0)));
+        assert_eq!(parse_version("v0.22"), Some((0, 22, 0)));
+        assert_eq!(parse_version("v1.0"), Some((1, 0, 0)));
+        assert_eq!(parse_version("v1.00"), Some((1, 0, 0)));
+        // Same version, different spelling.
+        assert!(same_version("v0.11", "0.11.0"));
+        assert!(same_version("v0.11", "v0.11.0"));
+        assert!(same_version("v1.0", "1.0.0"));
+        assert!(same_version("v1.00", "1.0.0"));
+        // Upgrade chain: v0.11 -> v0.12 -> v0.22 -> v1.0.
+        assert!(is_newer("v0.12", "0.11.0"));
+        assert!(!is_newer("v0.12", "0.12.0"));
+        assert!(is_newer("v0.22", "0.12.0"));
+        assert!(!is_newer("v0.22", "0.22.0"));
+        assert!(is_newer("v1.0", "0.22.0"));
+        assert!(is_newer("v1.00", "0.22.0"));
+        assert!(!is_newer("v1.0", "1.0.0"));
+        // An older tag is never an update.
+        assert!(!is_newer("v0.11", "0.11.0"));
+        assert!(!is_newer("v0.11", "0.12.0"));
+        assert!(!is_newer("v0.12", "0.22.0"));
+        assert!(!is_newer("v0.22", "1.0.0"));
+        assert_eq!(normalize_tag("v0.11"), "v0.11");
+        assert_eq!(normalize_tag("0.12"), "v0.12");
+    }
+
+    #[test]
+    fn two_part_tag_release_is_detected_and_keeps_its_spelling() {
+        let body = r#"{
+            "tag_name": "v0.12",
+            "html_url": "https://github.com/SlimaneBentaiba/lately/releases/tag/v0.12",
+            "assets": [
+                {"name": "lately-v0.12-android.apk", "browser_download_url": "https://example.test/a.apk"},
+                {"name": "lately-v0.12-windows-x64.zip", "browser_download_url": "https://example.test/w.zip"}
+            ]
+        }"#;
+        let r = parse_release(body).unwrap();
+        assert!(is_newer(&r.tag, "0.11.0"));
+        assert_eq!(normalize_tag(&r.tag), "v0.12");
+        assert_eq!(
+            select_asset_url(&r, UpdateTarget::Android),
+            "https://example.test/a.apk"
+        );
+        assert_eq!(
+            select_asset_url(&r, UpdateTarget::Desktop),
+            "https://example.test/w.zip"
+        );
+        // The same release tag as the running version is not an update.
+        let same = r"#{
+            "tag_name": "v0.11",
+            "html_url": "https://github.com/SlimaneBentaiba/lately/releases/tag/v0.11",
+            "assets": []
+        }"#;
+        let r = parse_release(same).unwrap();
+        assert!(!is_newer(&r.tag, "0.11.0"));
+        assert!(same_version(&r.tag, "0.11.0"));
+    }
+
+    #[test]
     fn asset_selection_per_platform() {
         let r = sample_release();
         assert_eq!(
@@ -509,5 +572,10 @@ mod tests {
         assert!(!is_dismissed(&conn, "v0.1.3"));
         assert_eq!(normalize_tag(" 0.2.0 "), "v0.2.0");
         assert_eq!(normalize_tag("v0.2.0"), "v0.2.0");
+        // A dismissed two-part tag also matches the three-part version.
+        dismiss(&conn, "v0.11").unwrap();
+        assert!(is_dismissed(&conn, "v0.11"));
+        assert!(is_dismissed(&conn, "0.11.0"));
+        assert!(!is_dismissed(&conn, "v0.12"));
     }
 }

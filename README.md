@@ -97,7 +97,7 @@ manually on `main`. The workflow builds two APKs and uploads them as artifacts:
 
 ### Build a signed Release APK from a tag
 
-Push a tag like `v0.1.0`. The **Release Android APK and Windows app** workflow
+Push a tag like `v0.12` (see the versioning rule in [RELEASING.md](RELEASING.md)). The **Release Android APK and Windows app** workflow
 builds a signed release APK and a Windows zip, then attaches both to one
 GitHub Release. See [RELEASING.md](RELEASING.md) for
 the secrets you must add and how to create the signing key.

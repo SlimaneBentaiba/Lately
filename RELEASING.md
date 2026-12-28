@@ -1,5 +1,42 @@
 # Releasing Lately
 
+## Versioning rule
+
+Every Lately release follows this rule, starting at **`v0.11`**:
+
+| Change size | Tag step | Example | `Cargo.toml` version |
+| --- | --- | --- | --- |
+| Small fix / patch | +0.01 | `v0.11` -> `v0.12` | `0.12.0` |
+| Important / big update | +0.10 | `v0.12` -> `v0.22` | `0.22.0` |
+| Huge update | +1.00 | `v1.0` / `v1.00` | `1.0.0` |
+
+Rules:
+
+- The starting version is `v0.11`. `Cargo.toml` has `0.11.0`.
+- Release tags have two parts (`vX.YY`). `Cargo.toml` and `Cargo.lock` always
+  use three parts (`X.YY.0`), which is valid SemVer.
+- `v0.11` and `0.11.0` are the same version. The in-app update check reads a
+  missing patch number as `.0`, so `v0.11` == `0.11.0`, and `v0.12` is newer
+  than `v0.11`.
+- Every completed update must do all of these steps:
+  1. Bump `version` in `Cargo.toml` and the `lately` entry in `Cargo.lock`
+     to `X.YY.0`.
+  2. Commit and push to `main`.
+  3. Create a tag that matches the version with two parts, for example `v0.12`.
+  4. Push the tag. The **Release Android APK and Windows app** workflow then
+     publishes both the Android APK and the Windows ZIP to GitHub Releases.
+
+Example: a small fix after `v0.11`:
+
+```sh
+# 1. Set version = "0.12.0" in Cargo.toml and Cargo.lock.
+git add Cargo.toml Cargo.lock
+git commit -m "Bump version to 0.12.0"
+git push origin main
+git tag v0.12
+git push origin v0.12
+```
+
 ## 1. Create the signing key (once, keep it forever)
 
 Run this on your computer. Keep the `.jks` file and the passwords safe.
@@ -57,28 +94,28 @@ Set the four secrets to get updates that install cleanly and keep your data.
 
 ## 3. Make a release
 
-Read `version` in `Cargo.toml` (now `0.1.0`). Bump it if needed, commit,
-then push a tag that matches it:
+Bump the version (see the versioning rule above), commit to `main`, then
+create and push the matching `vX.YY` tag. The
+**Release Android APK and Windows app** workflow runs on every `v*` tag. It
+does these steps:
 
-```sh
-git tag v0.1.0
-git push origin v0.1.0
-```
+- Runs `cargo test --locked` on Ubuntu and Windows.
+- Builds the signed Android release APK, checks 16 KB ELF page alignment,
+  and applies the Lately icon and version stamp.
+- Builds the Windows desktop app and packs `lately.exe` with `assets/` in a ZIP.
+- Creates one GitHub Release with these files:
 
-The **Release Android APK and Windows app** workflow builds the signed APK
-and the Windows app, then creates one GitHub Release with these files:
-
-- `lately-v0.1.0-android.apk` and `lately-v0.1.0-android.apk.sha256`
-- `lately-v0.1.0-windows-x64.zip` (contains `lately.exe` and `assets/`)
+  - `lately-v0.12-android.apk` and `lately-v0.12-android.apk.sha256`
+  - `lately-v0.12-windows-x64.zip`
 
 The release is marked as **Latest**. The app reads this release from
 `https://api.github.com/repos/SlimaneBentaiba/lately/releases/latest`, so the
 newest release must always be marked as **Latest** and its assets must keep
 the `.apk` and `.zip` names.
 
-On each release, Android `versionName` is the release tag (for example
-`v0.1.3`) and `versionCode` comes from `GITHUB_RUN_NUMBER`, so it always
-increases. Keep the `version` in `Cargo.toml` equal to the tag without the
-`v`, because the in-app update check compares the tag with that version.
+On each release, Android `versionName` is the release tag (for example `v0.12`)
+and `versionCode` comes from `GITHUB_RUN_NUMBER`, so it always increases. Keep
+the `version` in `Cargo.toml` equal to the tag with `.0` as the patch part,
+because the in-app update check compares the tag with that version.
 
-Use the same signing key for all future versions. Change only the tag number.
+Use the same signing key for all future versions. Change only the version number.
