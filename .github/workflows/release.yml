@@ -248,6 +248,8 @@ jobs:
     needs: [android, windows]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
       - name: Download release files
         uses: actions/download-artifact@v4
         with:
@@ -264,6 +266,7 @@ jobs:
           files=(dist/*)
           test "${#files[@]}" -gt 0
           gh release create "$tag" "${files[@]}" \
+            --repo "${{ github.repository }}" \
             --title "Lately $tag" \
             --generate-notes \
             --latest
