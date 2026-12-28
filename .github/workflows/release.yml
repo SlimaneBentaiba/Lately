@@ -90,12 +90,14 @@ jobs:
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
-            keystore="$RUNNER_TEMP/release.keystore"
+            keystore=".signing/release.keystore"
+            mkdir -p .signing
             printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$keystore"
             test -s "$keystore"
             echo "Signing: persistent keystore from GitHub Secrets (ANDROID_KEYSTORE_*)."
           else
-            keystore="$RUNNER_TEMP/debug.keystore"
+            keystore=".signing/debug.keystore"
+            mkdir -p .signing
             rm -f "$keystore"
             keytool -genkeypair \
               -keystore "$keystore" \
@@ -128,6 +130,10 @@ jobs:
           LATELY_VERSION_NAME: ${{ github.ref_name }}
           LATELY_VERSION_CODE: ${{ github.run_number }}
         run: bash tools/android-icon-patch.sh release
+
+      - name: Remove temporary signing files
+        if: always()
+        run: rm -rf .signing
 
       - name: Verify 16 KB ELF page alignment
         run: |
