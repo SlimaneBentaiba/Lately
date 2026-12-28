@@ -897,12 +897,12 @@ mod tests {
 
     #[test]
     fn parse_release_reads_body_and_summary() {
-        let body = r#"{
+        let body = r##"{
             "tag_name": "v0.12",
             "html_url": "https://github.com/SlimaneBentaiba/lately/releases/tag/v0.12",
             "body": "## What's New\n\n- A cleaner updates screen.\n",
             "assets": []
-        }"#;
+        }"##;
         let r = parse_release(body).unwrap();
         assert!(r.body.contains("cleaner updates screen"));
         assert_eq!(
