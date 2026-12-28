@@ -1701,7 +1701,7 @@ fn App() -> Element {
     let selection_ui = use_signal_sync(SelectionUi::default);
     let summaries = use_signal_sync(SummaryUi::default);
     let trail = use_signal(|| vec![Screen::Home]);
-    let update_ui = use_signal_sync(updater::UpdateUi::default);
+    let mut update_ui = use_signal_sync(updater::UpdateUi::default);
     use_context_provider(|| update_ui);
     use_hook(move || {
         platform::diag("startup: stage=app_mount");
