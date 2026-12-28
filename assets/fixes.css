@@ -259,3 +259,36 @@ body,
     color: var(--text-tertiary);
     font-weight: 400;
 }
+
+/* Update banner: a discreet newspaper strip under the masthead. */
+.update-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sp-8);
+    margin-top: var(--sp-12);
+    padding: var(--sp-4) 0;
+    border-top: var(--rule-hair) solid var(--rule);
+    border-bottom: var(--rule-hair) solid var(--rule);
+    font-family: var(--font-text);
+    font-size: var(--fs-meta);
+    line-height: var(--lh-meta);
+    color: var(--text);
+}
+
+.update-banner .update-text {
+    flex: 1 1 160px;
+    min-width: 0;
+}
+
+.update-banner .update-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-4);
+}
+
+.update-banner .action-btn {
+    border: var(--rule-hair) solid var(--text);
+    border-radius: 0;
+    box-shadow: none;
+}

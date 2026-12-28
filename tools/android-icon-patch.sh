@@ -137,7 +137,10 @@ short_sha="${commit_sha:0:7}"
 if [ -z "$short_sha" ]; then
   short_sha="local"
 fi
-if [ -n "${GITHUB_RUN_NUMBER:-}" ]; then
+if [ -n "${LATELY_VERSION_NAME:-}" ]; then
+  # Release builds: match the release tag/version exactly.
+  version_name="${LATELY_VERSION_NAME}"
+elif [ -n "${GITHUB_RUN_NUMBER:-}" ]; then
   version_name="${base_version}-${short_sha}-b${GITHUB_RUN_NUMBER}"
 else
   version_name="${base_version}-${short_sha}"

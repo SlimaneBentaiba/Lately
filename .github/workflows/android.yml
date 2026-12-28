@@ -210,25 +210,40 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           "$HOME/.cargo/bin/dx" --version
 
-      - name: Create test signing keystore
+      - name: Configure release signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          keytool -genkeypair \
-            -keystore release.keystore \
-            -storepass latelytest \
-            -keypass latelytest \
-            -alias lately \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "CN=Lately Test, OU=Test, O=Lately, L=Algiers, C=DZ"
-
-      - name: Add test signing config
-        run: |
-          cat >> Dioxus.toml <<'EOF'
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            keystore="$RUNNER_TEMP/release.keystore"
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$keystore"
+            test -s "$keystore"
+            echo "Signing: persistent keystore from GitHub Secrets (ANDROID_KEYSTORE_*)."
+          else
+            keystore="$RUNNER_TEMP/debug.keystore"
+            rm -f "$keystore"
+            keytool -genkeypair \
+              -keystore "$keystore" \
+              -storepass android \
+              -keypass android \
+              -alias androiddebugkey \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug, O=Android, C=US"
+            KEYSTORE_PASSWORD=android
+            KEY_ALIAS=androiddebugkey
+            KEY_PASSWORD=android
+            echo "::warning::ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS or ANDROID_KEY_PASSWORD is missing. Falling back to a temporary debug signing key. Updates cannot install over a build with a different signature. Add the secrets to fix this."
+          fi
+          cat >> Dioxus.toml <<EOF
 
           [bundle.android]
-          jks_file = "release.keystore"
-          jks_password = "latelytest"
-          key_alias = "lately"
-          key_password = "latelytest"
+          jks_file = "$keystore"
+          jks_password = "$KEYSTORE_PASSWORD"
+          key_alias = "$KEY_ALIAS"
+          key_password = "$KEY_PASSWORD"
           EOF
 
       - name: Run Rust unit tests

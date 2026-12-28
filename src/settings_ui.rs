@@ -1,5 +1,6 @@
 use crate::ai;
 use crate::settings::{self, InterestRow, SettingsForm};
+use crate::updater::{self, UpdateUi};
 use crate::Theme;
 use dioxus::prelude::*;
 
@@ -181,6 +182,38 @@ fn choose_theme(mut theme: Signal<Theme>, next: Theme) {
     crate::save_theme(next);
 }
 
+fn check_updates_manual(mut ui: Signal<UpdateUi, SyncStorage>) {
+    if ui.read().checking {
+        return;
+    }
+    {
+        let mut u = ui.write();
+        u.checking = true;
+        u.status = Some("Checking for updates...".to_string());
+    }
+    std::thread::spawn(move || {
+        crate::refresh::ensure_db();
+        let res = updater::manual_check();
+        let mut u = ui.write();
+        u.checking = false;
+        match res {
+            Ok(Some(info)) => {
+                u.status = Some(format!("New version available ({}).", info.version));
+                u.available = Some(info);
+            }
+            Ok(None) => {
+                u.status = Some(format!(
+                    "Lately is up to date ({}).",
+                    updater::current_version_label()
+                ));
+            }
+            Err(e) => {
+                u.status = Some(e);
+            }
+        }
+    });
+}
+
 fn provider_row(p: &'static ai::Preset, mut form: Signal<SettingsForm, SyncStorage>) -> Element {
     let selected = form.read().preset == p.id;
     let id = p.id;
@@ -209,6 +242,7 @@ pub fn SettingsScreen() -> Element {
     let mut show_article_key = use_signal(|| false);
     let mut show_google_key = use_signal(|| false);
     let theme_sig = use_context::<Signal<Theme>>();
+    let update_ui = use_context::<Signal<UpdateUi, SyncStorage>>();
     let sections: Vec<String> = crate::db::with_conn(|c| crate::db::sections(c))
         .unwrap_or_default()
         .into_iter()
@@ -236,6 +270,8 @@ pub fn SettingsScreen() -> Element {
     let gemini_translate_on = !google_engine_on;
     let google_key_missing = google_engine_on && f.translate_google_api_key.trim().is_empty();
     let default_google_endpoint = settings::DEFAULT_GOOGLE_TRANSLATE_ENDPOINT;
+    let upd = update_ui();
+    let current_version = updater::current_version_label();
 
     rsx! {
         main { class: "settings",
@@ -745,6 +781,26 @@ pub fn SettingsScreen() -> Element {
                     } else {
                         "Notifications are not available in this version of Lately."
                     }
+                }
+            }
+
+            section { class: "settings-section",
+                h3 { class: "settings-h", "Updates" }
+                p { class: "settings-note", "Current version: {current_version}" }
+                div { class: "settings-actions",
+                    button {
+                        class: "btn",
+                        r#type: "button",
+                        disabled: upd.checking,
+                        onclick: move |_| check_updates_manual(update_ui),
+                        if upd.checking { "Checking..." } else { "Check for updates" }
+                    }
+                    if let Some(s) = upd.status.clone() {
+                        span { class: "status-text", role: "status", "{s}" }
+                    }
+                }
+                p { class: "settings-note",
+                    "Lately checks GitHub for a new version in the background at most once a day."
                 }
             }
 

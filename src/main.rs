@@ -12,6 +12,7 @@ mod settings;
 mod settings_ui;
 mod shell;
 mod translate;
+mod updater;
 
 use dioxus::prelude::*;
 use reader::ReaderData;
@@ -1700,9 +1701,17 @@ fn App() -> Element {
     let selection_ui = use_signal_sync(SelectionUi::default);
     let summaries = use_signal_sync(SummaryUi::default);
     let trail = use_signal(|| vec![Screen::Home]);
+    let update_ui = use_signal_sync(updater::UpdateUi::default);
+    use_context_provider(|| update_ui);
     use_hook(move || {
         platform::diag("startup: stage=app_mount");
         bootstrap(home);
+        // Background update check: never blocks startup.
+        std::thread::spawn(move || {
+            if let Some(info) = updater::startup_check() {
+                update_ui.write().available = Some(info);
+            }
+        });
         let elapsed = START
             .get()
             .map(|s| s.elapsed().as_millis())
@@ -1760,6 +1769,9 @@ fn App() -> Element {
     let tr = translate_ui();
     let sel_bubble = selection_ui().bubble;
     let sums = summaries();
+    let update_banner = update_ui()
+        .available
+        .map(|info| (info.version, info.url));
     let current_theme = theme();
     let theme_attr = match current_theme {
         Theme::Paper => "paper",
@@ -1868,6 +1880,29 @@ fn App() -> Element {
                         span { class: "date", "{date_line}" }
                     }
                     div { class: "rule-major" }
+                }
+
+                if let Some((ver, url)) = update_banner {
+                    div { class: "update-banner", role: "status",
+                        span { class: "update-text", "New version available ({ver})" }
+                        span { class: "update-actions",
+                            button {
+                                class: "action-btn",
+                                r#type: "button",
+                                onclick: move |_| reader::open_url(&url),
+                                "Update"
+                            }
+                            button {
+                                class: "action-btn",
+                                r#type: "button",
+                                onclick: move |_| {
+                                    updater::dismiss_in_db(&ver);
+                                    update_ui.write().available = None;
+                                },
+                                "Later"
+                            }
+                        }
+                    }
                 }
 
                 match screen {
