@@ -288,24 +288,39 @@ pub fn summary_lines(body: &str, max_lines: usize) -> Vec<String> {
         return Vec::new();
     }
     let lines: Vec<&str> = body.lines().collect();
-    let mut start = 0;
-    let mut end = lines.len();
-    let mut in_notes = false;
+    // First look for a notes section. The scan must pass earlier headings
+    // such as "Downloads" to find it.
+    let mut section: Option<(usize, usize)> = None;
     for (i, line) in lines.iter().enumerate() {
         let Some(h) = heading_text(line) else {
             continue;
         };
-        if notes_heading(h) {
-            if !in_notes {
-                start = i + 1;
-                end = lines.len();
-                in_notes = true;
-            }
-        } else if in_notes || stop_heading(h) {
-            end = i;
-            break;
+        if !notes_heading(h) {
+            continue;
         }
+        let stop = lines
+            .iter()
+            .enumerate()
+            .skip(i + 1)
+            .find(|(_, l)| heading_text(l).is_some())
+            .map(|(j, _)| j)
+            .unwrap_or(lines.len());
+        section = Some((i + 1, stop));
+        break;
     }
+    // No notes section: keep the top of the body, up to a non-notes heading.
+    let (start, end) = match section {
+        Some((s, e)) => (s, e),
+        None => {
+            let stop = lines
+                .iter()
+                .enumerate()
+                .find(|(_, l)| heading_text(l).map(stop_heading).unwrap_or(false))
+                .map(|(i, _)| i)
+                .unwrap_or(lines.len());
+            (0, stop)
+        }
+    };
     let mut out: Vec<String> = Vec::new();
     let mut in_code = false;
     for line in &lines[start..end] {
