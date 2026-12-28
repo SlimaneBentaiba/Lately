@@ -465,7 +465,7 @@ mod tests {
             "https://example.test/w.zip"
         );
         // The same release tag as the running version is not an update.
-        let same = r"#{
+        let same = r#"{
             "tag_name": "v0.11",
             "html_url": "https://github.com/SlimaneBentaiba/lately/releases/tag/v0.11",
             "assets": []
