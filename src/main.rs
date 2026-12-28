@@ -1769,9 +1769,10 @@ fn App() -> Element {
     let tr = translate_ui();
     let sel_bubble = selection_ui().bubble;
     let sums = summaries();
-    let update_banner = update_ui()
-        .available
-        .map(|info| (info.version, info.url));
+    let update_banner = update_ui().available.map(|info| {
+        let line = updater::banner_line(&info.summary);
+        (info.version, info.url, line)
+    });
     let current_theme = theme();
     let theme_attr = match current_theme {
         Theme::Paper => "paper",
@@ -1882,18 +1883,25 @@ fn App() -> Element {
                     div { class: "rule-major" }
                 }
 
-                if let Some((ver, url)) = update_banner {
+                if let Some((ver, url, line)) = update_banner {
                     div { class: "update-banner", role: "status",
-                        span { class: "update-text", "New version available ({ver})" }
+                        span { class: "update-copy",
+                            span { class: "update-label",
+                                span { class: "update-kicker", "New edition" }
+                                " · "
+                                span { class: "update-ver", "{ver}" }
+                            }
+                            span { class: "update-line", "{line}" }
+                        }
                         span { class: "update-actions",
                             button {
-                                class: "action-btn",
+                                class: "update-btn update-go",
                                 r#type: "button",
                                 onclick: move |_| reader::open_url(&url),
                                 "Update"
                             }
                             button {
-                                class: "action-btn",
+                                class: "update-btn update-later",
                                 r#type: "button",
                                 onclick: move |_| {
                                     updater::dismiss_in_db(&ver);

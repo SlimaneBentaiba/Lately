@@ -189,7 +189,7 @@ fn check_updates_manual(mut ui: Signal<UpdateUi, SyncStorage>) {
     {
         let mut u = ui.write();
         u.checking = true;
-        u.status = Some("Checking for updates...".to_string());
+        u.status = Some("Looking for a new edition…".to_string());
     }
     std::thread::spawn(move || {
         crate::refresh::ensure_db();
@@ -198,12 +198,12 @@ fn check_updates_manual(mut ui: Signal<UpdateUi, SyncStorage>) {
         u.checking = false;
         match res {
             Ok(Some(info)) => {
-                u.status = Some(format!("New version available ({}).", info.version));
+                u.status = Some(format!("A new edition is ready: {}.", info.version));
                 u.available = Some(info);
             }
             Ok(None) => {
                 u.status = Some(format!(
-                    "Lately is up to date ({}).",
+                    "You have the latest edition ({}).",
                     updater::current_version_label()
                 ));
             }
@@ -272,6 +272,11 @@ pub fn SettingsScreen() -> Element {
     let default_google_endpoint = settings::DEFAULT_GOOGLE_TRANSLATE_ENDPOINT;
     let upd = update_ui();
     let current_version = updater::current_version_label();
+    let last_checked =
+        updater::last_checked_in_db().unwrap_or_else(|| "Not checked yet".to_string());
+    let updates_checking = upd.checking;
+    let updates_status = upd.status.clone();
+    let update_available = upd.available.clone();
 
     rsx! {
         main { class: "settings",
@@ -786,21 +791,61 @@ pub fn SettingsScreen() -> Element {
 
             section { class: "settings-section",
                 h3 { class: "settings-h", "Updates" }
-                p { class: "settings-note", "Current version: {current_version}" }
-                div { class: "settings-actions",
-                    button {
-                        class: "btn",
-                        r#type: "button",
-                        disabled: upd.checking,
-                        onclick: move |_| check_updates_manual(update_ui),
-                        if upd.checking { "Checking..." } else { "Check for updates" }
+                dl { class: "update-meta",
+                    div { class: "update-meta-row",
+                        dt { "Current edition" }
+                        dd { "{current_version}" }
                     }
-                    if let Some(s) = upd.status.clone() {
-                        span { class: "status-text", role: "status", "{s}" }
+                    div { class: "update-meta-row",
+                        dt { "Last checked" }
+                        dd { "{last_checked}" }
                     }
                 }
+                button {
+                    class: "btn btn-block",
+                    r#type: "button",
+                    disabled: updates_checking,
+                    onclick: move |_| check_updates_manual(update_ui),
+                    if updates_checking {
+                        "Looking for a new edition…"
+                    } else {
+                        "Check for updates"
+                    }
+                }
+                if let Some(s) = updates_status {
+                    p { class: "update-status", role: "status", "{s}" }
+                }
+                if let Some(info) = update_available {
+                    div { class: "update-preview",
+                        span { class: "update-label",
+                            span { class: "update-kicker", "New edition" }
+                            " · "
+                            span { class: "update-ver", "{info.version}" }
+                        }
+                        h4 { class: "update-preview-title", "What's new" }
+                        if !info.summary.is_empty() {
+                            ul { class: "update-highlights",
+                                for line in info.summary.clone() {
+                                    li { "{line}" }
+                                }
+                            }
+                        }
+                        button {
+                            class: "btn btn-primary btn-block",
+                            r#type: "button",
+                            onclick: move |_| crate::reader::open_url(&info.url),
+                            "Download update"
+                        }
+                    }
+                }
+                button {
+                    class: "link-btn update-releases",
+                    r#type: "button",
+                    onclick: move |_| crate::reader::open_url(updater::RELEASES_URL),
+                    "View all releases"
+                }
                 p { class: "settings-note",
-                    "Lately checks GitHub for a new version in the background at most once a day."
+                    "Lately looks for a new edition on GitHub in the background, at most once a day."
                 }
             }
 

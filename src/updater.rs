@@ -14,6 +14,15 @@ use std::time::Duration;
 pub const LATEST_URL: &str =
     "https://api.github.com/repos/SlimaneBentaiba/lately/releases/latest";
 
+/// Public GitHub Releases page with all releases.
+pub const RELEASES_URL: &str = "https://github.com/SlimaneBentaiba/lately/releases";
+
+/// Max lines of release summary kept for the UI.
+pub const SUMMARY_MAX_LINES: usize = 3;
+
+/// Max characters in one summary line.
+const SUMMARY_LINE_MAX: usize = 120;
+
 /// Version of the running app, from `Cargo.toml`.
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -35,6 +44,7 @@ pub struct ReleaseAsset {
 pub struct Release {
     pub tag: String,
     pub html_url: String,
+    pub body: String,
     pub assets: Vec<ReleaseAsset>,
 }
 
@@ -48,10 +58,12 @@ pub enum UpdateTarget {
 /// A newer version that the user can download.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UpdateInfo {
-    /// Display version, for example `v0.1.2`.
+    /// Display version, for example `v0.12`.
     pub version: String,
     /// Direct asset URL, or the release page when no asset matches.
     pub url: String,
+    /// Up to three short, plain-text highlights from the release notes.
+    pub summary: Vec<String>,
 }
 
 /// UI state shared between the app shell and Settings.
@@ -202,6 +214,11 @@ pub fn parse_release(body: &str) -> Result<Release, CheckError> {
         .unwrap_or("")
         .trim()
         .to_string();
+    let body = v
+        .get("body")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
     let mut assets = Vec::new();
     if let Some(arr) = v.get("assets").and_then(|x| x.as_array()) {
         for a in arr {
@@ -228,8 +245,200 @@ pub fn parse_release(body: &str) -> Result<Release, CheckError> {
     Ok(Release {
         tag,
         html_url,
+        body,
         assets,
     })
+}
+
+// ---------- Release summary ----------
+
+fn heading_text(line: &str) -> Option<&str> {
+    let t = line.trim();
+    for prefix in ["### ", "## ", "# "] {
+        if let Some(rest) = t.strip_prefix(prefix) {
+            return Some(rest.trim().trim_end_matches('#').trim());
+        }
+    }
+    None
+}
+
+fn notes_heading(h: &str) -> bool {
+    let h = h.to_lowercase();
+    h.contains("what's new")
+        || h.contains("whats new")
+        || h.contains("highlights")
+        || h.contains("changes")
+}
+
+fn stop_heading(h: &str) -> bool {
+    let h = h.to_lowercase();
+    h.contains("download")
+        || h.contains("sha-256")
+        || h.contains("sha256")
+        || h.contains("checksum")
+        || h.contains("install")
+}
+
+/// Pick up to `max_lines` short, plain-text highlights from a release body.
+/// Markdown syntax is removed. Headings, tables, code blocks, images, HTML
+/// and checksum lines are skipped. When the body has a "What's New" (or
+/// "Highlights"/"Changes") section, only that section is used.
+pub fn summary_lines(body: &str, max_lines: usize) -> Vec<String> {
+    if max_lines == 0 {
+        return Vec::new();
+    }
+    let lines: Vec<&str> = body.lines().collect();
+    let mut start = 0;
+    let mut end = lines.len();
+    let mut in_notes = false;
+    for (i, line) in lines.iter().enumerate() {
+        let Some(h) = heading_text(line) else {
+            continue;
+        };
+        if notes_heading(h) {
+            if !in_notes {
+                start = i + 1;
+                end = lines.len();
+                in_notes = true;
+            }
+        } else if in_notes || stop_heading(h) {
+            end = i;
+            break;
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut in_code = false;
+    for line in &lines[start..end] {
+        let t = line.trim();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code || t.is_empty() {
+            continue;
+        }
+        if t.starts_with('#') || t.starts_with('|') || t.starts_with("![") || t.starts_with('<') {
+            continue;
+        }
+        if t.chars().all(|c| matches!(c, '-' | '*' | '_' | '=' | ' ')) {
+            continue;
+        }
+        let clean = clean_markdown_line(t);
+        if clean.is_empty() || is_checksum_line(&clean) {
+            continue;
+        }
+        if out.iter().any(|x| x.eq_ignore_ascii_case(&clean)) {
+            continue;
+        }
+        out.push(clean);
+        if out.len() >= max_lines {
+            break;
+        }
+    }
+    out
+}
+
+/// Summary for the UI: at most three concise lines.
+pub fn release_summary(body: &str) -> Vec<String> {
+    summary_lines(body, SUMMARY_MAX_LINES)
+}
+
+/// One-line summary for the update banner.
+pub fn banner_line(summary: &[String]) -> String {
+    summary
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "A new edition of Lately is ready to download.".to_string())
+}
+
+fn clean_markdown_line(line: &str) -> String {
+    let mut s = line.trim();
+    for prefix in ["- [ ] ", "- [x] ", "- [X] ", "- ", "* ", "+ ", "• "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim_start();
+            break;
+        }
+    }
+    if let Some(rest) = strip_numbered_item(s) {
+        s = rest;
+    }
+    let s = strip_links(s);
+    let s = s
+        .replace("**", "")
+        .replace("__", "")
+        .replace("~~", "")
+        .replace('`', "")
+        .replace('*', "");
+    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() > SUMMARY_LINE_MAX {
+        let cut: String = collapsed.chars().take(SUMMARY_LINE_MAX - 1).collect();
+        format!("{}…", cut.trim_end())
+    } else {
+        collapsed
+    }
+}
+
+fn strip_numbered_item(s: &str) -> Option<&str> {
+    let digits = s.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    let rest = &s[digits..];
+    let rest = rest.strip_prefix('.').or_else(|| rest.strip_prefix(')'))?;
+    if let Some(text) = rest.strip_prefix(' ') {
+        Some(text.trim_start())
+    } else {
+        None
+    }
+}
+
+/// Replace `[text](url)` with `text`.
+fn strip_links(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '[' {
+            out.push(c);
+            continue;
+        }
+        let mut text = String::new();
+        let mut closed = false;
+        for n in chars.by_ref() {
+            if n == ']' {
+                closed = true;
+                break;
+            }
+            text.push(n);
+        }
+        if closed && chars.peek() == Some(&'(') {
+            chars.next();
+            let mut depth = 1usize;
+            for n in chars.by_ref() {
+                if n == '(' {
+                    depth += 1;
+                } else if n == ')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            out.push_str(&text);
+        } else if closed {
+            out.push('[');
+            out.push_str(&text);
+            out.push(']');
+        } else {
+            out.push('[');
+            out.push_str(&text);
+        }
+    }
+    out
+}
+
+fn is_checksum_line(s: &str) -> bool {
+    let token = s.split_whitespace().next().unwrap_or("");
+    token.len() >= 32 && token.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// Pick the download URL for the target platform:
@@ -351,6 +560,7 @@ pub fn startup_check() -> Option<UpdateInfo> {
     Some(UpdateInfo {
         version: normalize_tag(&release.tag),
         url: select_asset_url(&release, current_target()),
+        summary: release_summary(&release.body),
     })
 }
 
@@ -365,7 +575,52 @@ pub fn manual_check() -> Result<Option<UpdateInfo>, String> {
     Ok(Some(UpdateInfo {
         version: normalize_tag(&release.tag),
         url: select_asset_url(&release, current_target()),
+        summary: release_summary(&release.body),
     }))
+}
+
+// ---------- Last checked time ----------
+
+fn last_check_time(conn: &Connection) -> Option<i64> {
+    db::setting_get(conn, KEY_LAST_CHECK)
+        .ok()
+        .flatten()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+}
+
+/// Human-readable time of the last update check, for example
+/// `Today at 14:32` or `Yesterday at 09:05`.
+pub fn last_checked_label(conn: &Connection) -> Option<String> {
+    let ts = last_check_time(conn)?;
+    let when = chrono::DateTime::from_timestamp(ts, 0)?
+        .with_timezone(&chrono::Local)
+        .naive_local();
+    Some(describe_check_time(when, chrono::Local::now().naive_local()))
+}
+
+/// Format a check time relative to `now`, without a time zone.
+pub fn describe_check_time(when: chrono::NaiveDateTime, now: chrono::NaiveDateTime) -> String {
+    use chrono::{Datelike, Timelike};
+    let clock = format!("{:02}:{:02}", when.hour(), when.minute());
+    let day = when.date();
+    let today = now.date();
+    if day == today {
+        format!("Today at {clock}")
+    } else if Some(day) == today.pred_opt() {
+        format!("Yesterday at {clock}")
+    } else if day.year() == today.year() {
+        format!("{} at {clock}", when.format("%b %-d"))
+    } else {
+        when.format("%b %-d, %Y at %H:%M").to_string()
+    }
+}
+
+/// Read the last checked time from the database for UI code.
+pub fn last_checked_in_db() -> Option<String> {
+    crate::refresh::ensure_db();
+    db::with_conn(|c| Ok(last_checked_label(c)))
+        .ok()
+        .flatten()
 }
 
 #[cfg(test)]
@@ -376,6 +631,7 @@ mod tests {
         Release {
             tag: "v0.1.3".to_string(),
             html_url: "https://github.com/SlimaneBentaiba/lately/releases/tag/v0.1.3".to_string(),
+            body: "## What's New\n\n- Faster refresh.\n".to_string(),
             assets: vec![
                 ReleaseAsset {
                     name: "lately-v0.1.3-android.apk".to_string(),
@@ -493,6 +749,7 @@ mod tests {
         let r = Release {
             tag: "v0.1.3".to_string(),
             html_url: "https://github.com/SlimaneBentaiba/lately/releases/tag/v0.1.3".to_string(),
+            body: String::new(),
             assets: vec![ReleaseAsset {
                 name: "lately-v0.1.3-android.apk".to_string(),
                 url: "https://example.test/lately-v0.1.3-android.apk".to_string(),
@@ -503,6 +760,7 @@ mod tests {
         let empty = Release {
             tag: "v0.1.3".to_string(),
             html_url: "https://example.test/release".to_string(),
+            body: String::new(),
             assets: Vec::new(),
         };
         assert_eq!(
@@ -577,5 +835,113 @@ mod tests {
         assert!(is_dismissed(&conn, "v0.11"));
         assert!(is_dismissed(&conn, "0.11.0"));
         assert!(!is_dismissed(&conn, "v0.12"));
+    }
+
+    #[test]
+    fn release_summary_uses_whats_new_section_without_markdown() {
+        let body = "\
+## Downloads
+
+| Platform | File |
+| --- | --- |
+| Android | `Lately-v0.12-android.apk` |
+
+## What's New
+
+- **Special Edition** banner for new releases.
+- [Settings](https://example.test/releases) now shows the **last checked** time.
+- Fixed `SHA` checksums and other small details.
+- A fourth line that must not appear.
+
+## SHA-256
+
+`deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef`
+";
+        let lines = summary_lines(body, 3);
+        assert_eq!(
+            lines,
+            vec![
+                "Special Edition banner for new releases.".to_string(),
+                "Settings now shows the last checked time.".to_string(),
+                "Fixed SHA checksums and other small details.".to_string(),
+            ]
+        );
+        // The preview helper keeps at most three lines.
+        assert_eq!(release_summary(body), lines);
+        assert_eq!(banner_line(&lines), "Special Edition banner for new releases.");
+        assert_eq!(
+            banner_line(&[]),
+            "A new edition of Lately is ready to download."
+        );
+    }
+
+    #[test]
+    fn release_summary_falls_back_to_plain_body_lines() {
+        let body = "Faster first launch.\n\n1. Cleaner settings.\n\n## Downloads\n\nWindows zip only.\n";
+        assert_eq!(
+            summary_lines(body, 3),
+            vec!["Faster first launch.".to_string(), "Cleaner settings.".to_string()]
+        );
+        // Checksum lines, images and code blocks are skipped.
+        let noisy = "![badge](https://example.test/b.png)\n```\ncode line\n```\n0123456789abcdef0123456789abcdef\nReal change here.\n";
+        assert_eq!(summary_lines(noisy, 3), vec!["Real change here.".to_string()]);
+        assert!(summary_lines("", 3).is_empty());
+        assert!(summary_lines("Something", 0).is_empty());
+        // Long lines are cut to a short length.
+        let long = "x".repeat(200);
+        let cut = summary_lines(&long, 1);
+        assert_eq!(cut.len(), 1);
+        assert!(cut[0].chars().count() <= SUMMARY_LINE_MAX);
+        assert!(cut[0].ends_with('…'));
+    }
+
+    #[test]
+    fn parse_release_reads_body_and_summary() {
+        let body = r#"{
+            "tag_name": "v0.12",
+            "html_url": "https://github.com/SlimaneBentaiba/lately/releases/tag/v0.12",
+            "body": "## What's New\n\n- A cleaner updates screen.\n",
+            "assets": []
+        }"#;
+        let r = parse_release(body).unwrap();
+        assert!(r.body.contains("cleaner updates screen"));
+        assert_eq!(
+            release_summary(&r.body),
+            vec!["A cleaner updates screen.".to_string()]
+        );
+        let no_body = r#"{"tag_name":"v0.12","html_url":"https://example.test/r","assets":[]}"#;
+        assert_eq!(parse_release(no_body).unwrap().body, "");
+    }
+
+    #[test]
+    fn last_checked_label_is_human_readable() {
+        use chrono::NaiveDate;
+        let now = NaiveDate::from_ymd_opt(2026, 12, 28)
+            .unwrap()
+            .and_hms_opt(15, 30, 0)
+            .unwrap();
+        let today = now - chrono::Duration::hours(3);
+        assert_eq!(describe_check_time(today, now), "Today at 12:30");
+        let yesterday = now - chrono::Duration::days(1);
+        assert_eq!(describe_check_time(yesterday, now), "Yesterday at 15:30");
+        let older = NaiveDate::from_ymd_opt(2026, 11, 5)
+            .unwrap()
+            .and_hms_opt(9, 5, 0)
+            .unwrap();
+        assert_eq!(describe_check_time(older, now), "Nov 5 at 09:05");
+        let last_year = NaiveDate::from_ymd_opt(2025, 12, 31)
+            .unwrap()
+            .and_hms_opt(23, 59, 0)
+            .unwrap();
+        assert_eq!(
+            describe_check_time(last_year, now),
+            "Dec 31, 2025 at 23:59"
+        );
+        // The stored check time is read back and formatted.
+        let conn = db::memory_conn();
+        assert_eq!(last_checked_label(&conn), None);
+        record_check(&conn, 1_700_000_000).unwrap();
+        let label = last_checked_label(&conn).unwrap();
+        assert!(label.contains(" at "), "unexpected label: {label}");
     }
 }

@@ -198,6 +198,12 @@ body,
     line-height: var(--lh-meta);
 }
 
+.btn-block {
+    display: flex;
+    width: 100%;
+    margin: 0 0 var(--sp-12);
+}
+
 .link-btn {
     display: inline-flex;
     align-items: center;
@@ -260,35 +266,202 @@ body,
     font-weight: 400;
 }
 
-/* Update banner: a discreet newspaper strip under the masthead. */
+/* ---------- Update UI: Special Edition strip and Settings preview ---------- */
+
+.update-kicker {
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+}
+
+.update-ver {
+    letter-spacing: 0.04em;
+    font-weight: 600;
+    color: var(--text-secondary);
+}
+
+/* Banner: Special Edition strip directly under the masthead. */
 .update-banner {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: var(--sp-8);
+    gap: var(--sp-8) var(--sp-16);
     margin-top: var(--sp-12);
-    padding: var(--sp-4) 0;
-    border-top: var(--rule-hair) solid var(--rule);
+    padding: var(--sp-12);
+    background: var(--surface);
+    border-top: var(--rule-major) solid var(--rule);
     border-bottom: var(--rule-hair) solid var(--rule);
+    border-radius: 0;
+    box-shadow: none;
+    color: var(--text);
+    font-family: var(--font-text);
+}
+
+.update-banner .update-copy {
+    display: flex;
+    flex: 1 1 180px;
+    flex-direction: column;
+    gap: var(--sp-4);
+    min-width: 0;
+}
+
+.update-banner .update-label,
+.update-preview .update-label {
+    font-family: var(--font-text);
+    font-size: var(--fs-kicker);
+    line-height: var(--lh-kicker);
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+}
+
+.update-banner .update-line {
     font-family: var(--font-text);
     font-size: var(--fs-meta);
     line-height: var(--lh-meta);
-    color: var(--text);
-}
-
-.update-banner .update-text {
-    flex: 1 1 160px;
-    min-width: 0;
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .update-banner .update-actions {
     display: flex;
-    flex-wrap: wrap;
+    flex: none;
+    align-items: center;
     gap: var(--sp-4);
+    margin-left: auto;
 }
 
-.update-banner .action-btn {
-    border: var(--rule-hair) solid var(--text);
+.update-banner .update-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 48px;
+    min-height: 48px;
+    padding: 0 var(--sp-16);
     border-radius: 0;
     box-shadow: none;
+    font-family: var(--font-text);
+    font-size: var(--fs-kicker);
+    line-height: var(--lh-kicker);
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+}
+
+.update-banner .update-go {
+    background: var(--text);
+    color: var(--bg);
+    border: var(--rule-hair) solid var(--text);
+}
+
+.update-banner .update-later {
+    background: transparent;
+    color: var(--text-secondary);
+    border: var(--rule-hair) solid transparent;
+    padding: 0 var(--sp-12);
+}
+
+.update-banner .update-go:active {
+    opacity: 0.85;
+}
+
+/* Settings: Updates. */
+.update-meta {
+    margin: 0 0 var(--sp-16);
+    border-top: var(--rule-hair) solid var(--rule);
+    border-bottom: var(--rule-hair) solid var(--rule);
+}
+
+.update-meta-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-16);
+    min-height: 48px;
+    padding: var(--sp-8) 0;
+}
+
+.update-meta-row + .update-meta-row {
+    border-top: var(--rule-hair) solid var(--rule);
+}
+
+.update-meta-row dt {
+    font-family: var(--font-text);
+    font-size: var(--fs-kicker);
+    line-height: var(--lh-kicker);
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--text-tertiary);
+}
+
+.update-meta-row dd {
+    margin: 0;
+    font-family: var(--font-text);
+    font-size: var(--fs-meta);
+    line-height: var(--lh-meta);
+    color: var(--text);
+    text-align: right;
+}
+
+.update-status {
+    margin: 0 0 var(--sp-12);
+    font-family: var(--font-text);
+    font-size: var(--fs-meta);
+    line-height: var(--lh-meta);
+    color: var(--text-secondary);
+}
+
+.update-preview {
+    margin: var(--sp-16) 0;
+    padding: var(--sp-16);
+    background: var(--surface);
+    border: var(--rule-hair) solid var(--rule);
+    border-top: var(--rule-major) solid var(--rule);
+    border-radius: 0;
+    box-shadow: none;
+}
+
+.update-preview-title {
+    margin: var(--sp-4) 0 var(--sp-8);
+    font-family: var(--font-headline);
+    font-weight: 700;
+    font-size: 22px;
+    line-height: 28px;
+    color: var(--text);
+}
+
+.update-highlights {
+    list-style: none;
+    margin: 0 0 var(--sp-16);
+    padding: 0;
+}
+
+.update-highlights li {
+    position: relative;
+    padding-left: var(--sp-16);
+    font-family: var(--font-text);
+    font-size: var(--fs-meta);
+    line-height: var(--lh-meta);
+    color: var(--text-secondary);
+}
+
+.update-highlights li + li {
+    margin-top: var(--sp-4);
+}
+
+.update-highlights li::before {
+    content: "—";
+    position: absolute;
+    left: 0;
+    color: var(--text-tertiary);
+}
+
+.update-preview .btn-block {
+    margin-bottom: 0;
+}
+
+.update-releases {
+    margin-top: var(--sp-4);
 }

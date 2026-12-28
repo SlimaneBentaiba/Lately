@@ -172,7 +172,7 @@ jobs:
           apk=$(find target/dx -type f -name app-release.apk | head -n 1)
           test -n "$apk"
           mkdir -p dist
-          name="lately-${GITHUB_REF_NAME}-android.apk"
+          name="Lately-${GITHUB_REF_NAME}-android.apk"
           cp "$apk" "dist/$name"
           (cd dist && sha256sum "$name" > "$name.sha256")
           ls -lh dist
@@ -235,7 +235,7 @@ jobs:
         run: dx build --platform desktop --release
 
       - name: Package exe and assets
-        run: pwsh -NoProfile -File tools/windows-package.ps1 -ZipName "lately-${env:GITHUB_REF_NAME}-windows-x64.zip"
+        run: pwsh -NoProfile -File tools/windows-package.ps1 -ZipName "Lately-${env:GITHUB_REF_NAME}-windows.zip"
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
@@ -249,6 +249,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Download release files
         uses: actions/download-artifact@v4
@@ -256,17 +258,23 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Build release notes
+        run: |
+          bash tools/release-notes.sh "$GITHUB_REF_NAME" dist "$RUNNER_TEMP/release-notes.md" "$RUNNER_TEMP/release-title.txt"
+          cat "$RUNNER_TEMP/release-notes.md"
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           tag="${GITHUB_REF_NAME}"
+          title=$(cat "$RUNNER_TEMP/release-title.txt")
           ls -lh dist
           shopt -s nullglob
           files=(dist/*)
           test "${#files[@]}" -gt 0
           gh release create "$tag" "${files[@]}" \
             --repo "${{ github.repository }}" \
-            --title "Lately $tag" \
-            --generate-notes \
+            --title "$title" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
             --latest

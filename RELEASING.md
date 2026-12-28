@@ -103,10 +103,17 @@ does these steps:
 - Builds the signed Android release APK, checks 16 KB ELF page alignment,
   and applies the Lately icon and version stamp.
 - Builds the Windows desktop app and packs `lately.exe` with `assets/` in a ZIP.
-- Creates one GitHub Release with these files:
+- Creates one GitHub Release titled `Lately v0.12` with these files:
 
-  - `lately-v0.12-android.apk` and `lately-v0.12-android.apk.sha256`
-  - `lately-v0.12-windows-x64.zip`
+  - `Lately-v0.12-android.apk` and `Lately-v0.12-android.apk.sha256`
+  - `Lately-v0.12-windows.zip`
+
+The release notes have three sections: **Downloads** (Android APK and Windows
+ZIP), **What's New**, and **SHA-256** checksums.
+To write your own notes, add a short `RELEASE_NOTES.md` file at the repo root
+before you push the tag. If its first line starts with `# `, that line becomes
+the release title. Without this file, the notes list the commits since the
+last tag and the title is `Lately <tag>`.
 
 The release is marked as **Latest**. The app reads this release from
 `https://api.github.com/repos/SlimaneBentaiba/lately/releases/latest`, so the
