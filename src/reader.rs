@@ -19,6 +19,13 @@ pub struct ReaderArticle {
     pub paragraphs: Vec<String>,
     pub saved: bool,
     pub image: Option<String>,
+    pub min_read: usize,
+}
+
+/// Estimated reading time in minutes at about 200 words per minute, never less than 1.
+pub fn min_read(text: &str) -> usize {
+    let words = text.split_whitespace().count();
+    (words.div_ceil(200)).max(1)
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -83,6 +90,11 @@ pub fn split_paragraphs(text: &str) -> Vec<String> {
 }
 
 fn base_data(full: &db::ArticleFull, paragraphs: Vec<String>) -> ReaderArticle {
+    let reading_source = if paragraphs.is_empty() {
+        full.excerpt.clone()
+    } else {
+        paragraphs.join(" ")
+    };
     let image = full
         .image_path
         .as_ref()
@@ -105,6 +117,7 @@ fn base_data(full: &db::ArticleFull, paragraphs: Vec<String>) -> ReaderArticle {
         paragraphs,
         saved: full.saved,
         image,
+        min_read: min_read(&reading_source),
     }
 }
 
@@ -184,6 +197,20 @@ pub fn open_url(url: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn min_read_uses_200_words_per_minute_with_a_floor_of_one() {
+        assert_eq!(min_read(""), 1);
+        assert_eq!(min_read("short text"), 1);
+        let exactly_200 = "word ".repeat(200);
+        assert_eq!(min_read(&exactly_200), 1);
+        let one_more = "word ".repeat(201);
+        assert_eq!(min_read(&one_more), 2);
+        let long = "word ".repeat(1000);
+        assert_eq!(min_read(&long), 5);
+        let longer = "word ".repeat(1001);
+        assert_eq!(min_read(&longer), 6);
+    }
 
     #[test]
     fn merged_sentences_get_a_space_after_the_period() {

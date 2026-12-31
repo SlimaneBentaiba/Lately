@@ -1323,9 +1323,23 @@ fn reader_page(
     };
     let a_id = a.id;
     let url = a.url.clone();
-    let byline_line = match &a.byline {
-        Some(b) => format!("{} · By {} · {}", a.source, b, a.date_label),
-        None => format!("{} · {}", a.source, a.date_label),
+    let mut meta_parts: Vec<String> = Vec::new();
+    if !a.source.trim().is_empty() {
+        meta_parts.push(a.source.trim().to_string());
+    }
+    if let Some(b) = a.byline.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
+        meta_parts.push(format!("By {b}"));
+    }
+    meta_parts.push(format!("{} min read", a.min_read));
+    if !a.date_label.trim().is_empty() {
+        meta_parts.push(a.date_label.trim().to_string());
+    }
+    let meta_line = meta_parts.join(" · ");
+    let crumb_section = a.section.trim().to_string();
+    let crumb_second = if a.source.trim().is_empty() {
+        String::new()
+    } else {
+        a.source.trim().to_string()
     };
     let has_text = !a.paragraphs.is_empty();
     let note = rd.note.clone().unwrap_or_else(|| {
@@ -1350,18 +1364,21 @@ fn reader_page(
     let (sum_open, sum_busy, sum_text, sum_err) = summary_view(&summaries(), &sum_key);
     let sum_key_btn = sum_key.clone();
 
+    let saved_class = if a.saved { "reader-act reader-act-saved" } else { "reader-act" };
     rsx! {
         main { class: "reader",
-            if let Some(img) = a.image.clone() {
-                figure { class: "hero-figure reader-hero",
-                    div { class: "hero-frame",
-                        img { src: "{img}", alt: "{a.title}", decoding: "async" }
-                    }
-                    figcaption { class: "photo-credit", "Photo: {a.source}" }
-                }
-            }
             div { class: "reader-main",
-                div { class: "kicker", "{a.section}" }
+                nav { class: "reader-crumbs", aria_label: "Section and source",
+                    if !crumb_section.is_empty() {
+                        span { class: "reader-crumb-primary", "{crumb_section}" }
+                    }
+                    if !crumb_section.is_empty() && !crumb_second.is_empty() {
+                        span { class: "reader-crumb-sep", "/" }
+                    }
+                    if !crumb_second.is_empty() {
+                        span { class: "reader-crumb-secondary", "{crumb_second}" }
+                    }
+                }
                 h2 {
                     class: "reader-headline",
                     "data-tblock": "{hk}",
@@ -1369,7 +1386,91 @@ fn reader_page(
                     lang: if hdir == "rtl" { "ar" } else { "en" },
                     "{title}"
                 }
-                div { class: "reader-byline", "{byline_line}" }
+                div { class: "reader-meta", "{meta_line}" }
+                div { class: "reader-actions", role: "group", aria_label: "Article actions",
+                    button {
+                        class: "{saved_class}",
+                        r#type: "button",
+                        aria_label: if a.saved { "Saved" } else { "Save" },
+                        "aria-pressed": if a.saved { "true" } else { "false" },
+                        onclick: move |_| toggle_save(a_id, reader_sig),
+                        svg {
+                            class: "reader-act-icon",
+                            width: "18",
+                            height: "18",
+                            view_box: "0 0 24 24",
+                            "aria-hidden": "true",
+                            fill: if a.saved { "currentColor" } else { "none" },
+                            stroke: "currentColor",
+                            stroke_width: "1.6",
+                            stroke_linecap: "round",
+                            stroke_linejoin: "round",
+                            path { d: "M6 3h12v18l-6-4.5L6 21z" }
+                        }
+                        span { if a.saved { "Saved" } else { "Save" } }
+                    }
+                    button {
+                        class: "reader-act",
+                        r#type: "button",
+                        onclick: move |_| not_interested(a_id, trail, home, section),
+                        svg {
+                            class: "reader-act-icon",
+                            width: "18",
+                            height: "18",
+                            view_box: "0 0 24 24",
+                            "aria-hidden": "true",
+                            fill: "none",
+                            stroke: "currentColor",
+                            stroke_width: "1.6",
+                            stroke_linecap: "round",
+                            circle { cx: "12", cy: "12", r: "9" }
+                            path { d: "M8 12h8" }
+                        }
+                        span { "Not interested" }
+                    }
+                    button {
+                        class: "reader-act",
+                        r#type: "button",
+                        disabled: sum_busy,
+                        "aria-expanded": if sum_open { "true" } else { "false" },
+                        onclick: move |_| toggle_brief(sum_key_btn.clone(), summaries, BriefJob::Reader(a_id)),
+                        svg {
+                            class: "reader-act-icon",
+                            width: "18",
+                            height: "18",
+                            view_box: "0 0 24 24",
+                            "aria-hidden": "true",
+                            fill: "none",
+                            stroke: "currentColor",
+                            stroke_width: "1.6",
+                            stroke_linecap: "round",
+                            stroke_linejoin: "round",
+                            path { d: "M6 3h8l4 4v14H6z" }
+                            path { d: "M14 3v4h4" }
+                            path { d: "M9 12h6M9 16h6" }
+                        }
+                        span { if sum_open { "Hide summary" } else { "Summarize" } }
+                    }
+                    button {
+                        class: "reader-act",
+                        r#type: "button",
+                        onclick: move |_| reader::open_url(&url),
+                        svg {
+                            class: "reader-act-icon",
+                            width: "18",
+                            height: "18",
+                            view_box: "0 0 24 24",
+                            "aria-hidden": "true",
+                            fill: "none",
+                            stroke: "currentColor",
+                            stroke_width: "1.6",
+                            stroke_linecap: "round",
+                            stroke_linejoin: "round",
+                            path { d: "M7 17L17 7M9 7h8v8" }
+                        }
+                        span { "Open original" }
+                    }
+                }
                 {brief_box(sum_open, sum_busy, sum_text, sum_err, "reader-summary", &sum_tkey, tr.clone())}
                 if rd.loading {
                     div { class: "loading", "Opening article…" }
@@ -1399,31 +1500,12 @@ fn reader_page(
                     }
                     div { class: "notice reader-note", "{note}" }
                 }
-                div { class: "reader-actions",
-                    button {
-                        class: "action-btn",
-                        r#type: "button",
-                        onclick: move |_| toggle_save(a_id, reader_sig),
-                        if a.saved { "Saved" } else { "Save" }
-                    }
-                    button {
-                        class: "action-btn",
-                        r#type: "button",
-                        onclick: move |_| not_interested(a_id, trail, home, section),
-                        "Not interested"
-                    }
-                    button {
-                        class: "action-btn",
-                        r#type: "button",
-                        disabled: sum_busy,
-                        onclick: move |_| toggle_brief(sum_key_btn.clone(), summaries, BriefJob::Reader(a_id)),
-                        if sum_open { "Hide summary" } else { "Summarize" }
-                    }
-                    button {
-                        class: "action-btn",
-                        r#type: "button",
-                        onclick: move |_| reader::open_url(&url),
-                        "Open original"
+                if let Some(img) = a.image.clone() {
+                    figure { class: "hero-figure reader-hero",
+                        div { class: "hero-frame",
+                            img { src: "{img}", alt: "{a.title}", decoding: "async" }
+                        }
+                        figcaption { class: "photo-credit", "Photo: {a.source}" }
                     }
                 }
             }
@@ -1741,7 +1823,7 @@ fn App() -> Element {
         let t = theme();
         platform::apply_system_bars(matches!(t, Theme::Paper));
         let bg = match t {
-            Theme::Paper => "#E3D1A9",
+            Theme::Paper => "#ece8df",
             Theme::Night => "#000000",
         };
         let _ = document::eval(&format!(
@@ -1824,9 +1906,9 @@ fn App() -> Element {
             div { class: "page",
                 header { class: "masthead-block",
                     div { class: "masthead-row",
-                        if platform::IS_DESKTOP && !is_home {
+                        if !is_home && (platform::IS_DESKTOP || matches!(&screen, Screen::Reader(_))) {
                             button {
-                                class: "desk-back",
+                                class: "desk-back back-btn",
                                 r#type: "button",
                                 aria_label: "Go back",
                                 title: "Back (Esc)",

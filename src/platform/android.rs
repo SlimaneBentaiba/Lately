@@ -160,7 +160,7 @@ fn apply_system_bars_inner(paper: bool) {
     use jni::objects::{JObject, JValue};
 
     let (bg, light_icons): (i32, bool) = if paper {
-        (0xFFE3D1A9u32 as i32, false)
+        (0xFFECE8DFu32 as i32, false)
     } else {
         (0xFF000000u32 as i32, true)
     };
