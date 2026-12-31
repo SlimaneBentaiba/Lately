@@ -620,6 +620,11 @@ html:has(.app[data-theme="night"]) body {
 
 .reader-body {
     margin-top: var(--sp-24);
+    width: 100%;
+}
+
+.reader-col {
+    min-width: 0;
 }
 
 .reader-body p {
@@ -632,7 +637,8 @@ html:has(.app[data-theme="night"]) body {
     -webkit-hyphens: auto;
 }
 
-.reader-body p:first-of-type::first-letter {
+/* Drop cap on the first paragraph of the left column only. */
+.reader-col-left > p:first-of-type::first-letter {
     float: left;
     font-family: var(--font-headline);
     font-weight: 700;
@@ -643,8 +649,8 @@ html:has(.app[data-theme="night"]) body {
 }
 
 /* Arabic and other RTL text: no drop cap, so letters stay connected. */
-.reader-body p[dir="rtl"]::first-letter,
-.reader[dir="rtl"] .reader-body p::first-letter {
+.reader-col-left > p[dir="rtl"]:first-of-type::first-letter,
+.reader[dir="rtl"] .reader-col-left > p:first-of-type::first-letter {
     float: none;
     font-family: inherit;
     font-weight: inherit;
@@ -665,6 +671,10 @@ html:has(.app[data-theme="night"]) body {
 
 .reader-hero {
     margin: var(--sp-32) 0 0;
+}
+
+.reader-hero .photo-credit {
+    font-style: italic;
 }
 
 .reader-related {

@@ -276,13 +276,34 @@
     }
 
     .reader-body {
-        column-count: 2;
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
         column-gap: clamp(36px, 4vw, 56px);
-        column-fill: balance;
+        align-items: start;
+        width: 100%;
+    }
+
+    .reader-col {
+        min-width: 0;
     }
 
     .reader-body p {
-        break-inside: avoid-column;
+        break-inside: auto;
+        orphans: 2;
+        widows: 2;
+    }
+
+    /* Hero image sits at the top of the right column, above its text. */
+    .reader-col-right {
+        display: flex;
+        flex-direction: column;
+    }
+
+    .reader-col-right .reader-hero {
+        order: -1;
+        width: 100%;
+        max-width: none;
+        margin: 0 0 var(--sp-24);
     }
 
     .reader-hero {

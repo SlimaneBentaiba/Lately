@@ -1,23 +1,20 @@
-# Lately v0.12
+# Lately v0.13
 
-## What's New
+## Fixes
 
-- **Reader redesign:** the article screen now matches the new editorial mockup.
-  - Clean breadcrumb (`Section / Source`), large Playfair Display headline and
-    one quiet metadata line with reading time (`X min read`).
-  - Top action row with offline inline SVG icons: **Save**, **Not interested**,
-    **Summarize** and **Open original**. The summary opens directly under the
-    action row and still translates with `AR`.
-  - Desktop reads in a centered container with a balanced 2-column article body
-    and a drop cap. Mobile stays single column. Arabic RTL never shows a drop cap.
-  - Muted warm-sand accent in Night and muted ink in Paper for metadata,
-    actions and the drop cap. Paper background is now `#ece8df`; Night stays `#000`.
-  - Full-color images and Related Stories sit below the article text, out of the
-    header.
-- **Top bar:** the back arrow on Reader is now visible on Android too, with a
-  48px touch target.
+- **Reader two-column layout:** the article body now fills both desktop
+  columns, with the columns balanced by word count. The full-color hero image
+  and its italic caption sit at the top of the right column. Mobile stays
+  single column.
+- **Article extractor:** paragraphs and headings (`<p>`, `<h2>`, `<h3>`,
+  `<blockquote>`, `<li>`) now stay separate blocks, so words no longer glue
+  together (`2026.So`, `(HAI).The`, `TechUS`). Articles saved by older
+  versions are fetched again in the background to refresh their text.
+- **Reading time:** `min read` now counts words across all paragraphs after
+  the full text loads, not only the excerpt.
 
-## Fixes and tests
+## Tests
 
-- Added a unit test for the new `min read` calculation (about 200 words per
-  minute, minimum 1).
+- Added unit tests for adjacent `<p>` blocks, heading plus body blocks, inline
+  markup and entities, glued legacy text, balanced column split, and reading
+  time across all paragraphs.

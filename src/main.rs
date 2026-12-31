@@ -358,8 +358,9 @@ fn open_article(
     let _ = db::with_conn(|c| db::mark_read(c, id));
     let data = reader::preview(id);
     let needs_fetch = data.loading;
+    let needs_refresh = data.stale;
     reader_sig.set(data);
-    if needs_fetch {
+    if needs_fetch || needs_refresh {
         std::thread::spawn(move || {
             let res = reader::fetch_and_store(id);
             let mut r = reader_sig.write();
@@ -368,10 +369,12 @@ fn open_article(
                 return;
             }
             r.loading = false;
+            r.stale = false;
             match res {
                 Ok((paragraphs, byline)) => {
                     let fresh_image = reader::preview(id).article.and_then(|a| a.image);
                     if let Some(a) = r.article.as_mut() {
+                        a.min_read = reader::min_read(&paragraphs.join(" "));
                         a.paragraphs = paragraphs;
                         if byline.is_some() {
                             a.byline = byline;
@@ -383,8 +386,16 @@ fn open_article(
                     r.note = None;
                 }
                 Err(_) => {
-                    r.note =
-                        Some("Full text is not available. Open the original page.".to_string());
+                    let empty = r
+                        .article
+                        .as_ref()
+                        .map(|a| a.paragraphs.is_empty())
+                        .unwrap_or(true);
+                    if empty {
+                        r.note = Some(
+                            "Full text is not available. Open the original page.".to_string(),
+                        );
+                    }
                 }
             }
         });
@@ -1359,6 +1370,15 @@ fn reader_page(
         let (t, d) = block_text(&pk, p, &tr);
         paras.push((pk, t, d));
     }
+    let split_at = reader::column_split(&a.paragraphs, a.image.is_some());
+    let mut left_paras = paras;
+    let right_paras = if split_at < left_paras.len() {
+        left_paras.split_off(split_at)
+    } else {
+        Vec::new()
+    };
+    let figure_in_body = has_text && !rd.loading;
+    let body_image = a.image.clone();
 
     let sum_key = format!("reader:{}", a.id);
     let (sum_open, sum_busy, sum_text, sum_err) = summary_view(&summaries(), &sum_key);
@@ -1475,13 +1495,33 @@ fn reader_page(
                 if rd.loading {
                     div { class: "loading", "Opening article…" }
                 } else if has_text {
-                    div { class: "reader-body", lang: "en",
-                        for (pk, pt, pd) in paras {
-                            p {
-                                "data-tblock": "{pk}",
-                                dir: "{pd}",
-                                lang: if pd == "rtl" { "ar" } else { "en" },
-                                "{pt}"
+                    div { class: "reader-body reader-cols", lang: "en",
+                        div { class: "reader-col reader-col-left",
+                            for (pk, pt, pd) in left_paras {
+                                p {
+                                    "data-tblock": "{pk}",
+                                    dir: "{pd}",
+                                    lang: if pd == "rtl" { "ar" } else { "en" },
+                                    "{pt}"
+                                }
+                            }
+                        }
+                        div { class: "reader-col reader-col-right",
+                            for (pk, pt, pd) in right_paras {
+                                p {
+                                    "data-tblock": "{pk}",
+                                    dir: "{pd}",
+                                    lang: if pd == "rtl" { "ar" } else { "en" },
+                                    "{pt}"
+                                }
+                            }
+                            if let Some(img) = body_image.clone() {
+                                figure { class: "hero-figure reader-hero",
+                                    div { class: "hero-frame",
+                                        img { src: "{img}", alt: "{a.title}", decoding: "async" }
+                                    }
+                                    figcaption { class: "photo-credit", "Photo: {a.source}" }
+                                }
                             }
                         }
                     }
@@ -1500,12 +1540,14 @@ fn reader_page(
                     }
                     div { class: "notice reader-note", "{note}" }
                 }
-                if let Some(img) = a.image.clone() {
-                    figure { class: "hero-figure reader-hero",
-                        div { class: "hero-frame",
-                            img { src: "{img}", alt: "{a.title}", decoding: "async" }
+                if !figure_in_body {
+                    if let Some(img) = a.image.clone() {
+                        figure { class: "hero-figure reader-hero",
+                            div { class: "hero-frame",
+                                img { src: "{img}", alt: "{a.title}", decoding: "async" }
+                            }
+                            figcaption { class: "photo-credit", "Photo: {a.source}" }
                         }
-                        figcaption { class: "photo-credit", "Photo: {a.source}" }
                     }
                 }
             }
